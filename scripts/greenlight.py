@@ -3105,6 +3105,56 @@ def _own_reflog(path, branch):
     return own
 
 
+def _rebase_question(row, terminals):
+    """Display a stopped Codex turn's choice without turning it into an answerable terminal prompt."""
+    ag = row.get("agent") or {}
+    if ag.get("state") not in ("waiting", "done") or ag.get("type") != "codex" or not ag.get("pane_key"):
+        return
+    term = next((t for t in terminals.get(row["id"], [])
+                 if f"{t.get('tabId')}:{t.get('leafId')}" == ag["pane_key"]), None)
+    if not term or not term.get("handle"):
+        return
+    try:
+        tail = orca("terminal", "read", "--terminal", term["handle"], "--limit", "60")["terminal"]["tail"]
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError):
+        return
+    if not isinstance(tail, str | list):
+        return
+    lines = [ade_common.screen_line(str(line)).rstrip() for line in (tail.splitlines() if isinstance(tail, str) else tail)]
+    row["rebase"].pop("question", None)
+    if question := _last_rebase_choice(lines):
+        row["rebase"]["question"] = question
+
+
+def _last_rebase_choice(lines):
+    """Only keep the latest turn. A composer with a footer or placeholder is still unsent."""
+    for i in range(len(lines) - 1, -1, -1):
+        text = lines[i]
+        if text.startswith("› "):
+            # A bordered composer separates the draft from its status line with a rule instead of a blank.
+            under = ["" if ade_common.CLOSE_RE.fullmatch(line.strip().replace(" ", "")) else line
+                     for line in lines[i + 1:]]
+            if any(line.startswith(("›", "• ")) for line in under):
+                return ""
+            if not ade_common.PLACEHOLDER_RE.fullmatch(text[2:]) and ade_common._codex_footer(under, True) == len(under):
+                return ""
+        if text.startswith("? ") and text != "? for shortcuts":
+            break
+    else:
+        return ""
+    parts = [text[2:]]
+    for line in lines[i + 1:]:
+        if line.startswith(("• ", "›")):
+            break
+        if line.startswith("  • "):
+            parts.append(line.strip())
+        elif line.startswith("  "):
+            parts[-1] += " " + line.strip()
+    if len(parts) >= 3 and parts[0].endswith("?"):
+        return ade_common.clean_prompt_str(" ".join(parts))[:1000]
+    return ""
+
+
 def screen(ws, terminals):
     """What the workspace's newest agent terminal shows (ade_common.agent_state over its last 60 lines), or None."""
     agent_type, pane = canonical_agent(ws["agent"].get("type")), ws["agent"].get("pane_key")
@@ -3329,6 +3379,10 @@ def _wait_at_prompt(ws):
     ag = ws["agent"]
     ag["state"] = "waiting"
     ws["next"].update(owner="me", action=waiting_action(ag, f" in {ag['terminal']}"))
+    if not ag.get("asking") and ws.get("mr"):
+        import fullsend  # noqa: PLC0415
+        if fullsend.is_member(ws) and fullsend.relation(ws) == "diverged":
+            ws["next"]["action"] += " · Local and remote histories have diverged. Review both before publishing."
     remember_ask(ws.get("id"), prompt_text(ag) or ag.get("last") or "")
 
 
@@ -4343,6 +4397,9 @@ def _scan(save=True, only=None, fresh=False, _backfill_retries=0):
     # One open-MR/PR listing per project resolves most branches without per-branch lookups.
     local_rows = [r for r in rows if r.get("local") or r.get("rebase")]
     rows = [r for r in rows if not r.get("local") and not r.get("rebase")]
+    for r in local_rows:
+        if r.get("rebase"):
+            _rebase_question(r, terminals)
     pairs = {(r["forge"], r["project"]) for r in rows}
     with diag.span("scan_phase", name="listings", one=only is not None):
         open_by_branch, closes, milestones, listed, failed = list_projects(pairs, notify=only is None, strict=only is not None)
