@@ -329,15 +329,18 @@ from prompt_store import (
     workspace_chain,
 )
 
-def _live_goal_guard(path, r):
-    """Re-read the live goal before an automatic merge or push. Return an error if held, parked or changed."""
+def _live_goal_guard(path, r, push=False):
+    """Re-read the live goal before an automatic merge or push. Return an error if held, parked or changed.
+    push: the PR title a "Merge #N: <title>" goal copies in is a name, not a hold. A merge stays strict about it."""
     live_goals = ade_common.goals()
     live_goal = (live_goals.get(path) or "").strip() if isinstance(live_goals, dict) else ""
     scanned_comment = ((r.get("comment") if "comment" in r else r.get("goal")) or "").strip()
     if live_goal:
-        if greenlight.HOLD_RE.search(live_goal) or greenlight.PARKED_RE.search(live_goal) or greenlight.AUTOMATION_RE.search(live_goal):
-            return "workspace goal is held or parked"
         ws = {**r, "goal": live_goal, "comment": live_goal}
+        stop = greenlight.publish_stop(ws, r.get("mr") or {}) if push else any(
+            rx.search(live_goal) for rx in (greenlight.HOLD_RE, greenlight.PARKED_RE, greenlight.AUTOMATION_RE))
+        if stop:
+            return "workspace goal is held or parked"
         ws.pop("_intents", None)
         live_intents = greenlight.intents(ws, r.get("mr") or {})
         if live_intents.get("is_held") or live_intents.get("is_parked"):
@@ -940,6 +943,8 @@ def _full_send_status(row, card, agent):
     nxt = row.get("next") or {}
     if nxt.get("owner") == "me" and (nxt.get("action") or "").startswith("agent is waiting") and agent.get("state") != "working":
         return "Decision required · " + nxt["action"]
+    if agent.get("state") == "waiting":  # a live prompt outranks whatever the last scan or tick noted
+        return "Decision required · " + greenlight.waiting_action(agent)
     hold = card.get("rereview_hold") or {}
     if hold.get("sha") and hold["sha"] == mr.get("sha") and hold.get("target") == mr.get("target_branch"):
         detail = hold.get("summary") or next((e.get("detail") for e in card.get("activity") or []
@@ -2311,6 +2316,10 @@ def _check_saved_fix(row, w):
         return "Inspect local work before starting a Full send fix."
     if row.get("card") and orchestrate.parked(row, {}, ws_state.decision_records()):
         return "Answer the pending decision before starting a Full send fix."
+    if orchestrate.target_unconfirmed(row):
+        return "Confirm the request's new target branch before starting a Full send fix."
+    if orchestrate.peer_left_push(row, state_io.read_json(greenlight.STATE / "last.json", {}).get("rows") or []):
+        return "Another workspace has your decision about this request. Answer it there first."
     try:
         if orchestrate.current_mr_state(row) != orchestrate.scanned_mr_state(row):
             return "The request changed. Refresh before starting a fix."
@@ -2346,6 +2355,8 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
         prompt, err = _saved_prompt(row, name, kind, prompt, unattended)
         if err:
             return {"error": err}
+        if generation:  # a fix that may publish asks the unanswered question first, whatever the last agent's state
+            prompt += orchestrate._lost_question(row, any_state=True)
     card_key = row.get("card") or name
     if row and "Prior attempt failed" not in prompt and (not saved or _attempt_step(row, kind, saved)):  # never another stage's failures
         card = ws_state.load(card_key)
