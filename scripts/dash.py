@@ -1549,9 +1549,9 @@ def local_twin(w, twins):
     return next((x for x in twins if greenlight.is_local(x) and same(x)), w)
 
 
-def _launch_available(launch, agent, pick=None, fallback_order=None, defer_agent=None, verifier=None):
+def _launch_available(launch, agent, pick=None, fallback_order=None, defer_agent=None, verifier=None, local=True):
     """Start a workspace agent on a configured model with quota left."""
-    chain = workspace_chain(pick or (agent, None, None))
+    chain = workspace_chain(pick or (harness.canonical(agent), None, None))
     if fallback_order:
         ranks = {name: i for i, name in enumerate(fallback_order)}
         ordered = sorted(chain[1:] if pick else chain,
@@ -1561,8 +1561,8 @@ def _launch_available(launch, agent, pick=None, fallback_order=None, defer_agent
         chain = fullsend.verifier_candidates(verifier, chain)
         if not chain:
             return None, {"error": "Choose a verifier model different from the Full send model."}
-    ready = harness.available_fallbacks(chain)
-    error = "All configured workspace models are at their usage limits."
+    ready, skips = harness.eligible(chain, record=True, local=local)
+    error = "No eligible workspace models: " + ", ".join(skips)
     for i, (engine, model, effort) in enumerate(ready):
         try:
             result = launch(engine, model, effort, retry=i > 0)
@@ -1603,7 +1603,7 @@ def _tree_new_launch(call, w, new, wid, goal, gate):
     def launch_remote(engine, model, effort, **_):
         return call("agent", "launch", "--agent", engine, "--worktree", f"id:{wid}",
                     *(["--prompt", prompt] if goal else []), *launch_flags((engine, model, effort)))
-    return _launch_available(launch_remote, agent)[1]
+    return _launch_available(launch_remote, agent, local=False)[1]
 
 
 def tree_new(path, o):
@@ -2386,7 +2386,7 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
         return greenlight.orca("agent", "launch", "--agent", engine, "--worktree", f"id:{w['worktreeId']}",
                                "--prompt", prompt + push_rule, *launch_flags((engine, model, effort)))
     a, result = _launch_available(launch, agent, pick, fallback_order=rest if kind == "verify" else None,
-                                  defer_agent=builder, verifier=row if kind == "verify" else None)
+                                  defer_agent=builder, verifier=row if kind == "verify" else None, local=greenlight.is_local(w))
     if a is None:
         return result
     if step := _attempt_step(row, kind, saved):
@@ -3879,7 +3879,7 @@ def trees_payload(listings=None, listed_at=None, *, frame=None, board=None):
             ug, hm = f_ug.result(), f_hm.result()
     # listOk: the listing is complete (tmux and every ADE answered): a worktree or session it lacks may still be there
     return {"trees": ts, "listOk": tmux_ok and not failed, "listedAt": at, "panes": bp, "repoHosts": rh,
-            "agents": harness.uncapped_first(greenlight.CONFIG.get("agents") or ["claude", "codex"]),  # the page's default: one with quota
+            "agents": harness.uncapped_first(greenlight.CONFIG.get("agents") or greenlight.DEFAULT_AGENTS),  # the page's default: one with quota
             "usage": ug,
             **({"hostMetrics": hm} if hm else {}), **({"pane_events": pe} if pe else {}), **sf}
 

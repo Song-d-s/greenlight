@@ -27,6 +27,9 @@ import microtick  # noqa: E402
 import orchestrate  # noqa: E402
 import ws_state  # noqa: E402
 
+# Every Full send test that reaches a launch simulates it, so this machine's agent installs and logins must not decide it.
+pytestmark = pytest.mark.usefixtures("signed_in_agents")
+
 
 BRIEF = orchestrate.brief  # the recovery fixture stubs it
 

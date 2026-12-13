@@ -93,10 +93,11 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent  # the skill dir: lifecycles/, prompts/, examples/, memory/
 STATE = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
 # Only what differs between users. config.json's keys replace these whole (no deep merge).
+DEFAULT_AGENTS = ("claude", "codex", "agy")
 DEFAULTS = {
     "me": None,                       # your GitLab/GitHub username; None = ask glab (else gh) once, cached in me.json
     "review_bot": None,               # a bot the `review_bot` step assigns as assignee + reviewer; None skips the step
-    "agents": ["claude", "codex"],    # dispatch order: on a usage limit greenlight moves to the next one (claude|codex|opencode|pi|gemini|agy)
+    "agents": list(DEFAULT_AGENTS),  # dispatch order: on a usage limit greenlight moves to the next one (claude|codex|opencode|pi|gemini|agy)
     "bins": {},                       # CLI paths when they're off the PATH greenlight runs with, e.g. {"wt": "~/tools/wt"}; see bins.py
                                       # (an agent's harnesses.<h>.bin wins over bins.<h>)
     "harnesses": {},                  # per agent: {"bypass": true} for full access, {"bin": path}, {"model": id} its default model; see harness.py
@@ -4204,6 +4205,7 @@ def workspace_row(w, branch, forge, project, backfills):
                                goal == backfills[w["worktreeId"]].get("goal") and (not comment or STATUS_LINE_RE.search(comment))),
         "comment": comment,
         "pinned": w.get("isPinned"), "linked_mr": linked,
+        **({} if is_local(w) else {"hostId": w["hostId"]}),  # another paired host's: its agents run there (is_local)
         "agent": {"state": ag.get("state", "none"), "type": canonical_agent(ag.get("agentType")),
                   **({"model": ag["model"]} if isinstance(ag.get("model"), str) and ag["model"] else {}),
                   **({"menu_h": ag["menu_h"]} if ag.get("menu_h") else {}),  # the live view tells an answered menu by it

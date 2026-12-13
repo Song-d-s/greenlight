@@ -209,6 +209,8 @@ with mock.patch.object(dash, "live_agents", return_value={}):
 _row = {"project": "octo/widgets", "name": "ws", "next": {"step": "ci_green"}}
 dash.settings("prompt-agent-set", "widgets/ci", json.dumps({"model": "codex:gpt-5.5", "effort": "low"}))
 _live = {"w1": ({"displayName": "ws", "worktreeId": "w1"}, {"state": "done"})}
+_signed_in = mock.patch.object(dash.harness, "unavailable", return_value=None)
+_signed_in.start()  # simulated launches, independent of local logins
 _launches = []
 def _fake_launch(*a):
     _launches.append(a)
@@ -348,6 +350,7 @@ with mock.patch.object(dash, "live_agents", return_value=_live), mock.patch.obje
     assert dash.run("ws", "", kind="threads", saved=True)["agent"] == "claude" and _launches[0][-4:] == ("--model", "claude-opus-5-5", "--effort", "high"), _launches
     assert dash.AUTO_HEAD in _launches[0][_launches[0].index("--prompt") + 1]
     assert "Don't push, post, resolve or retry" not in _launches[0][_launches[0].index("--prompt") + 1]
+_signed_in.stop()
 assert dash._attempt_step({"next": {"step": "review"}}, "review", True) == "review" and dash._attempt_step({"next": {"step": "threads"}}, "verify", True) is None
 assert "stack cascade" in dash._saved_prompt({**_vrow, "next": {"step": "no_conflicts", "cascade": "rebase"}}, "ws", "conflicts", "")[1]
 # --unattended: an automation's CI fix goes out under your Auto-run gate (orchestrate._fix_prompt), not "until I say so"
