@@ -575,6 +575,18 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
             ("OpenCode", "opencode"),
         ]
         let fullCat = buildModelCatalog(from: sampleRaw, current: "gemini-4-neon-high")
+        check("catalog only reports discovery failure after an unsuccessful lookup",
+              ModelDiscovery.idle.caption(source: nil) == nil
+              && ModelDiscovery.loading.caption(source: nil) == nil
+              && ModelDiscovery.failed.caption(source: nil) == "Bundled · discovery unavailable"
+              && ModelDiscovery.loaded.caption(source: "live") == "Catalog · live")
+        let extra = [("OpenCode default", "opencode"), ("Vendor model", "opencode:vendor/small")]
+        let group = buildModelCatalog(from: extra, current: "opencode").first
+        check("catalog search by name and id keeps provider defaults automatic",
+              group?.matching("SMALL").first?.id == "opencode:vendor/small"
+              && group?.matching("default").first?.id == "opencode"
+              && group?.matching("absent").isEmpty == true
+              && resolvedModelFallbacks(saved: nil, primaryModel: "claude", rawOptions: extra, tier: .fast).first?.model == "opencode")
         let writerCat = buildModelCatalog(from: sampleRaw, current: "claude-haiku-5-5") { writerHarnesses.contains(harnessOf($0)) }
         let anthropic = fullCat.first { $0.manufacturer == .anthropic }
         let openai = fullCat.first { $0.manufacturer == .openai }
@@ -690,6 +702,13 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         _ = fbSub
         selCore.modelFallbacks = nil
         selCore.recordLocalLimit("claude", now: Date(timeIntervalSince1970: nowEpoch))
+        func agyPools(gemini: Double) -> [[String: Any]] {
+            [["id": "agy", "at": nowEpoch, "windows": [["label": "5h", "pct": gemini]],
+              "pools": [["label": "5h", "pct": gemini, "family": "Gemini"], ["label": "Week", "pct": 100, "family": "Claude + GPT"]]]]
+        }
+        check("a full Claude + GPT pool does not cap Antigravity's Gemini models",
+              cappedHarnessesFromUsage(agyPools(gemini: 40), now: nowEpoch).isEmpty)
+        check("a full Gemini pool caps Antigravity", cappedHarnessesFromUsage(agyPools(gemini: 100), now: nowEpoch) == ["agy"])
         let cappedNow = selCore.isLocallyCapped("claude", now: Date(timeIntervalSince1970: nowEpoch + 60))
         let uncappedAfterReset = !selCore.isLocallyCapped("claude", now: Date(timeIntervalSince1970: nowEpoch + 301))
         selCore.recordLocalLimit("agy", model: "gemini-4-neon-high", now: Date(timeIntervalSince1970: nowEpoch))

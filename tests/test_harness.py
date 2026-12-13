@@ -237,6 +237,8 @@ def test_models_lists_every_installed_harness(harness_env, gl_home, monkeypatch)
         return harness.subprocess.CompletedProcess(cmd, 0, stdout=agy_out, stderr="")
     monkeypatch.setattr(harness.subprocess, "run", run)
     ms = {m["id"]: m for m in harness.models()}
+    sources = {i: m.pop("source") for i, m in ms.items()}  # every row names where it came from (KeyError otherwise)
+    assert sources["gpt-6-luna"] == "cached" and sources["agy:claude-opus-5-5-high"] == sources["agy"] == "live"
     assert ms["claude-opus-5-5"]["harness"] == "claude" and ms["gpt-6-luna"] == {"id": "gpt-6-luna", "name": "GPT-6-Luna", "harness": "codex"}
     assert "secret" not in ms and "codex:secret" not in ms and ms["codex:astra-9"]["harness"] == "codex" and "codex" in ms
     assert ms["gemini-4-neon-low"]["name"] == "Gemini 4 Neon (Low)"
@@ -1088,3 +1090,29 @@ def test_restricted_fallback_distinguishes_missing_from_non_executable(gl_home, 
         assert reasons == [reason, reason]
         reasons.clear()
         cli.touch()
+
+
+def test_catalog_sources_and_stale_discovery(gl_home, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(gl_home))
+    monkeypatch.setattr(harness, "CONFIG", {"harnesses": {}})
+    for name, output in (("agy", "bad"), ("opencode", "vendor/model"), ("pi", "provider model context\nvendor lite 128K")):
+        exe = gl_home / name
+        exe.write_text(f"#!/bin/sh\necho '{output}'\n")
+        exe.chmod(0o700)
+        harness.CONFIG["harnesses"][name] = {"bin": str(exe)}
+    monkeypatch.setattr(harness, "installed", lambda h: True)
+    (gl_home / "models-agy.json").write_text(json.dumps({"t": 1, "models": [["gemini-test", "Test"], ["--flag", "bad"], 5]}))
+    cache = gl_home / "models_cache.json"
+    cache.write_text(json.dumps({"models": [{"slug": "gpt-test"}, {"slug": "bad space"}]}))
+    harness.os.utime(cache, (1, 1))
+    rows = {m["id"]: m for m in harness.models()}
+    assert all(harness.route(h) == (h, None) and h in rows for h in harness.H)
+    assert rows["gemini-test"]["source"] == rows["gpt-test"]["source"] == "stale cache"
+    assert rows["claude"]["source"] == rows["gemini:flash"]["source"] == "bundled"
+    assert rows["pi:vendor/lite"]["source"] == rows["opencode:vendor/model"]["source"] == "live"
+    assert "agy:--flag" not in rows and "codex:bad space" not in rows
+    cache.write_text('{"models":42}')
+    (gl_home / "models-agy.json").unlink()
+    rows = {m["id"]: m for m in harness.models()}
+    assert rows["agy"]["source"] == rows["codex"]["source"] == "unavailable"
+    assert rows["opencode:vendor/model"]["source"] == "cached"
