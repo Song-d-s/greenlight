@@ -2275,7 +2275,7 @@ def test_scope_review_evidence_and_cache(gl_home, monkeypatch):
     _, schema, keys = decide.haiku_prompt({}, q)
     raw = {"q0": {"p_yes": 0.1, "evidence": evidence}}
     assert decide._claude_answers({"result": json.dumps(raw)}, schema) == raw
-    assert decide.haiku_parse(q, keys, raw)["q"]["evidence"] == evidence
+    assert decide.haiku_parse(q, keys, schema, raw)["q"]["evidence"] == evidence
 
 
 def test_each_question_says_which_fields_it_answers_with():

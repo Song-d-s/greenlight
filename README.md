@@ -331,7 +331,7 @@ The footer shows signed-in accounts in fallback order, followed by other install
 
 ### Restricted calls
 
-Background text generation (including suggestions, page design and System One CLI calls) runs without tools. Nightly patch review receives only the supplied prompt and diff. Both use a fresh directory and ignore `bypass`. Only Claude Code currently qualifies. It must support safe mode, strict MCP configuration, disabled commands, an empty tool list and explicit file read denial to prevent automatic `@file` expansion. Greenlight skips other CLIs, including Codex and Antigravity, even when selected as the primary. Without an eligible runner, generation returns no answer and review fails.
+Background text generation (including suggestions, page design and System One CLI calls) runs without tools. Nightly patch review receives only the supplied prompt and diff. Both use a fresh directory and ignore `bypass`. Claude Code qualifies for both. It must support safe mode, strict MCP configuration, disabled commands, an empty tool list and explicit file read denial to prevent automatic `@file` expansion. Codex and Antigravity qualify for text generation only, with their own tool controls. Greenlight skips other CLIs even when selected as the primary. Without an eligible runner, generation returns no answer and review fails.
 
 ## Quota fallback
 

@@ -1450,6 +1450,9 @@ test("look: a prompt restyles the chrome (not the terminals), undo walks back, a
   assert.deepEqual((await lastSave(page)).skin, {});
   await page.evaluate(() => term.looked("no idea"));
   assert.match(await page.textContent("#toast"), /Couldn't restyle/);
+  assert.match(await page.textContent("#toast"), /Couldn't restyle\. No usable colors/);
+  await page.evaluate(() => term.looked("[]"));
+  assert.match(await page.textContent("#toast"), /Couldn't design\. No usable colors/);
   assert.deepEqual(page._errs, []);
 });
 
