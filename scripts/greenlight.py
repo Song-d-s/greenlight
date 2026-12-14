@@ -2678,6 +2678,13 @@ def intents(ws, mr=None):
                         dated.append(d)
                     out["revisit_date"] = next((d for d in dated if d), None) or (when(text) if not any(cues) and len(parts) == 1 else None)
                 else:
+                    if k in ("is_held", "is_parked"):
+                        # A work-stopping "yes" from the model alone needs a second ask to agree: one flaky answer is cached for a day,
+                        # and a full-send push sat held on it (#622). A distinct key keeps its own cache entry even when len(asked) == 1;
+                        # if the second ask falls back to "local" (uncached), fail closed and retry on the next scan.
+                        again = decide_mod.batch(text, {f"{k}_confirm": asked[k]}).get(f"{k}_confirm")
+                        if again and again["provider"] != "local" and again["prob"] < INTENTS[k][1]:
+                            continue
                     out[k] = True
     if model_on and not out["revisit_date"]:
         out["revisit_date"] = work_resumes_on(text)  # an explicit dated work pause must not become indefinite on a weak model answer
