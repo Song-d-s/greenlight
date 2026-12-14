@@ -118,6 +118,7 @@ DEFAULTS = {
     "mr_cache_ttl": 600,              # seconds an unchanged MR's cached details (discussions, approvals, jobs) are reused; 0 = off
     "mr_cache_full_every": 6,         # every Nth full scan refetches every MR anyway (approvals/CI that don't bump updated_at)
     "forge_concurrency": 8,           # max concurrent glab/gh calls across all processes on this host; 0 = unlimited
+    "delivery": {},                   # per ping kind: "banner" | "desk" | "board" (overrides autonomy.DELIVERY_DEFAULTS)
 }
 
 
@@ -4967,7 +4968,6 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
         q = q | {"auto": None}
     with (STATE / "ping.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        diag.event("ping", ping_kind=kind, ws_n=len(ws or ()), proactive=proactive, ask=ask)
         return _ping(text, key, ws, kind, proactive, ask, q)
 
 
@@ -4995,11 +4995,17 @@ def _log_full_send_call(fs, prop, kind, audit_id):
         print(f"full send log: {e}", file=sys.stderr)
 
 
-def _send_composed(q, key, display_ws, decision_ws, kind):
+def delivery_policy(kind, cfg=None):
+    """Return the delivery policy ('banner', 'desk', or 'board') for a ping kind from config.json + defaults."""
+    return _mod("autonomy").delivery_policy(kind, cfg=cfg, state=STATE)
+
+
+def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta=None):
     """Record and deliver asks.compose's question, or the answer it gives itself. An answer that is the caller's own option comes
     back as {"auto": option}, for the caller to act on; any other is carried out by asks.run_answers."""
     decisions_mod = _mod("decisions")
-    ev = {"text": q["text"], "raw": q["raw"]} | ({"key": key} if key else {}) | ({"ws": display_ws} if display_ws else {})
+    ev = ({"text": q["text"], "raw": q["raw"]} | ({"key": key} if key else {}) | ({"ws": display_ws} if display_ws else {})
+          | (delivery_meta or {}))
     rid = decisions_mod.asked(q["text"], "ping", key, decision_ws, kind, extra={f: q[f] for f in ("options", "shown", "acts", "raw")})
     if q["auto"] is not None:
         act = q["acts"][q["auto"]]
@@ -5025,7 +5031,9 @@ def _recover_auto(text, key, decisions_mod, autonomy_mod):
                 and a.get("ts", 0) > time.time() - FLAP and r and r.get("answer_via") == "auto"):
             if any(e.get("auto", {}).get("id") == a["id"] for e in outbox_events()):
                 return None
+            rec_kind = a.get("kind") or r.get("kind")
             outbox({"text": text, "key": key, "ws": a.get("ws") or [],
+                    "delivery": delivery_policy(rec_kind), **({"kind": rec_kind} if rec_kind else {}),
                     "auto": {"id": a["id"], "choice": a["choice"], "prob": a["prob"]}})
             print(f"auto: {a['choice']}  (recovered; undo: autonomy.py undo {a['id']}). Act on it now as the user's answer.")
             return {"auto": a["choice"], "id": a["id"]}
@@ -5102,8 +5110,10 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None):
     decisions_mod, autonomy_mod = _mod("decisions"), _mod("autonomy")
     if key and not ask:
         if back := _recover_auto(text, key, decisions_mod, autonomy_mod):
+            diag.event("ping", ping_kind=kind, ws_n=len(ws or ()), proactive=proactive, ask=ask, outcome="recovered")
             return back
         if why := _asked_lately(text, key):
+            diag.event("ping", ping_kind=kind, ws_n=len(ws or ()), proactive=proactive, ask=ask, outcome="skipped")
             print(f"skipped: {why}")
             return None
     names, raw_ws = scanned_names(), list(ws)
@@ -5114,18 +5124,23 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None):
     if proactive and not slug:
         kind = slug = "proactive"
     if (proactive or slug in autonomy_mod.PROACTIVE) and (g := _held_by_gate(slug, text, key, autonomy_mod)):
+        diag.event("ping", ping_kind=slug or kind, ws_n=len(ws or ()), proactive=proactive, ask=ask, outcome="held")
         return {"held": g}
+    eff_kind = slug or decisions_mod.kind_of(kind, key, decisions_mod.situations(decision_ws, text))
+    policy = delivery_policy(eff_kind)
+    diag.event("ping", ping_kind=eff_kind or kind, ws_n=len(ws or ()), proactive=proactive, ask=ask, delivery=policy)
+    delivery_meta = {"delivery": policy} | ({"kind": eff_kind} if eff_kind else {})
     if q and (ask or not slug):
-        return _send_composed(q, key, display_ws, decision_ws, kind)
+        return _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta)
     fs = _full_send_of(decision_ws, generation=True) if slug and not ask else None
     prop = None if ask or not slug else autonomy_mod.quiet_propose(slug, text, full_send=fs and fs[1])
-    ev = {"text": text} | ({"key": key} if key else {}) | ({"ws": display_ws} if display_ws else {})
+    ev = {"text": text} | ({"key": key} if key else {}) | ({"ws": display_ws} if display_ws else {}) | delivery_meta
     if prop and prop["tier"] == 1:
         if done := _answer_for_you(ev, prop, fs, slug, kind, decision_ws):
             return done
         prop = None
     if q:  # no tier-1 answer for the caller's own options: the question asks.py wrote (or its plain one)
-        return _send_composed(q, key, display_ws, decision_ws, kind)
+        return _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta)
     if prop and prop["tier"] == 2:
         ev["suggest"] = {f: prop[f] for f in ("choice", "index", "prob", "count", "agree")}
     return _deliver(ev, decision_ws, kind, prop, ask)
