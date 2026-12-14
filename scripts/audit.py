@@ -1509,14 +1509,34 @@ def merge_verdict(ws, mr):
     return {"ok": False, "failed": [], "pending": True}
 
 
+def _base_check(check):
+    return re.split(r"[#@]", str(check or ""))[0]
+
+
+def _evidence(f):
+    return str(f.get("evidence") or "").strip().rstrip(".")
+
+
+def _failure(f):
+    ev = _evidence(f)
+    return f"{f['contract']} ({f['check']}, p={f['p_broken']:.2f})" + (f" {ev}" if ev else "")
+
+
+def _failures(failed):
+    return "; ".join(map(_failure, failed))
+
+
 def summary(res):
-    if res.get("inconclusive"):
-        return "Scope audit inconclusive after reassessment. A file or change and reason are missing."
+    if res.get("inconclusive"):  # conclusive non-scope failures first so truncation never hides secrets/tests, then evidenced scope parts
+        kept = [f for f in res.get("failed") or () if _evidence(f) or _base_check(f.get("check")) != "diff_matches_goal"]
+        kept.sort(key=lambda f: 0 if _base_check(f.get("check")) == "no_secrets_or_pii" else 1 if _base_check(f.get("check")) != "diff_matches_goal" else 2)
+        found = _failures(kept)
+        return "Scope audit inconclusive after reassessment: a file or change and reason are missing" + (f". Found: {found}" if found else "")
     if res.get("pending"):
         return "auditing"
     if res.get("error"):
         return f"the audit couldn't run ({res['error']})"
-    return "; ".join(f"{f['contract']} ({f['check']}, p={f['p_broken']:.2f})" + (f" {f['evidence']}" if f.get("evidence") else "") for f in res["failed"]) or "passed"
+    return _failures(res["failed"]) or "passed"
 
 
 def once(f, stale=None):

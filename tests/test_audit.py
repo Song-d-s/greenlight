@@ -639,6 +639,22 @@ f = audit.state_dir() / f"{audit.key(wt, '0' * 40)}.json"
 f.write_text(json.dumps({**json.loads(f.read_text()), "ts": 1}))
 with mock.patch.object(audit, "forge_diff", return_value=DIFF):
     assert audit.merge_audit(wt, sha="0" * 40, goal="Merge #1", project="octo/x", iid=3)["ok"]  # ...and retried once it's 10 minutes old
+# an inconclusive scope audit still shows evidenced scope parts and conclusive non-scope failures (#533's hold hid them)
+fail = lambda c, ev, contract="NoScopeCreep": {"contract": contract, "check": c, "p_broken": 0.8, "evidence": ev}
+s = audit.summary({"inconclusive": True, "failed": [fail("diff_matches_goal", ""), fail("diff_matches_goal@2", "scripts/chat.py: refactor beyond the goal.")]})
+assert s.startswith("Scope audit inconclusive") and "diff_matches_goal@2, p=0.80) scripts/chat.py: refactor beyond the goal" in s, s
+assert "(diff_matches_goal," not in s and not s.endswith("."), s  # the part with no reason isn't listed, and trailing '.' is stripped
+assert not audit.summary({"inconclusive": True, "failed": [fail("diff_matches_goal", "")]}).endswith("."), "greenlight appends '. Merge anyway?'"
+s_nonscope = audit.summary({"inconclusive": True, "failed": [
+    fail("diff_matches_goal", "."),
+    fail("diff_matches_goal@2", "scripts/chat.py: unrelated."),
+    fail("tests_not_weakened", "", contract="GenuineFix"),
+    fail("no_secrets_or_pii", "", contract="SafeToPublish"),
+]})
+assert "SafeToPublish (no_secrets_or_pii, p=0.80)" in s_nonscope and "GenuineFix (tests_not_weakened, p=0.80)" in s_nonscope, s_nonscope
+assert s_nonscope.index("SafeToPublish") < s_nonscope.index("GenuineFix") < s_nonscope.index("NoScopeCreep"), s_nonscope
+assert "(diff_matches_goal," not in s_nonscope and ".; " not in s_nonscope and not s_nonscope.endswith("."), s_nonscope
+assert not audit.summary({"failed": [fail("tests_not_weakened", "Test files: 1 assertion lines removed, 0 added.", contract="GenuineFix")]}).endswith(".")
 # the forge's diff comes first (the agent can't shape it); an empty diff is an error, not a pass
 calls.clear()
 with mock.patch.object(audit, "forge_diff", return_value=DIFF.replace("x = 2", "x = 7")) as fd:
