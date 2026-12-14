@@ -356,10 +356,191 @@ func paletteSnippet(_ text: String, matchStart: Int, matchLen: Int) -> String {
     return (lo > 0 ? "…" : "") + slice
 }
 
+// MARK: - Window Project Scope Filter
+
+/// Mirrors WindowGeometry.swift (`buildProjectList`) and terminal.html (`projOf` / `inView` / `homes`)
+/// so Jump (⌘J) lists and matches only workspaces, tabs, and workspace commands within the window's
+/// selected projects (or everything when all projects are selected).
+struct PaletteProjectScope {
+    private let selected: Set<String>
+    private let namedProjects: [(id: String, repos: Set<String>, paths: Set<String>, dirs: [String])]
+    private let repoOwner: [String: String]
+    private let allowedHosts: Set<String>?
+
+    init?(selectedProjects: [String]?, savedProjects: [[String: Any]], configuredProjects: [[String: Any]], rawTrees: [[String: Any]]) {
+        guard let selectedProjects, !selectedProjects.isEmpty else { return nil }
+        let selectedSet = Set(selectedProjects)
+        self.selected = selectedSet
+
+        var projs: [(id: String, repos: Set<String>, paths: Set<String>, dirs: [String])] = []
+        var idIndex: [String: Int] = [:]
+        var nameIndex: [String: Int] = [:]
+        func addOrMerge(_ p: [String: Any]) {
+            guard let id = p["id"] as? String, !id.isEmpty else { return }
+            let repos = (p["repos"] as? [String]) ?? []
+            let paths = (p["paths"] as? [String]) ?? []
+            let dirs = (p["dirs"] as? [String]) ?? []
+            if let idx = idIndex[id] {
+                for r in repos { projs[idx].repos.insert(r) }
+                for path in paths { projs[idx].paths.insert(path) }
+                for d in dirs where !projs[idx].dirs.contains(d) { projs[idx].dirs.append(d) }
+            } else {
+                let idx = projs.count
+                projs.append((id: id, repos: Set(repos), paths: Set(paths), dirs: dirs))
+                idIndex[id] = idx
+            }
+            if let name = p["name"] as? String, !name.isEmpty, nameIndex[name.lowercased()] == nil {
+                nameIndex[name.lowercased()] = idIndex[id]
+            }
+        }
+        // Ingest projects.json first so configured repos/dirs survive even when trees has 0 worktrees for a repo.
+        for p in configuredProjects { addOrMerge(p) }
+        for p in savedProjects { addOrMerge(p) }
+
+        let explicitRepos = Set(projs.flatMap(\.repos))
+        for w in rawTrees {
+            guard w["main"] as? Bool == true, let repo = w["project"] as? String, !repo.isEmpty,
+                  let raw = (w["cfg"] as? [String: Any])?["name"] as? String else { continue }
+            let name = String(raw.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+            guard !name.isEmpty, name.lowercased() != "no man's land", !explicitRepos.contains(repo) else { continue }
+            if let i = nameIndex[name.lowercased()] {
+                projs[i].repos.insert(repo)
+            } else {
+                let slug = name.lowercased().replacingOccurrences(of: #"[^a-z0-9_]+"#, with: "_", options: .regularExpression)
+                let id = "p" + String(slug.prefix(40))
+                if let i = idIndex[id] {
+                    projs[i].repos.insert(repo)
+                } else {
+                    let idx = projs.count
+                    projs.append((id: id, repos: [repo], paths: [], dirs: []))
+                    idIndex[id] = idx
+                    nameIndex[name.lowercased()] = idx
+                }
+            }
+        }
+
+        var owner: [String: String] = [:]
+        for p in projs {
+            for r in p.repos where owner[r] == nil { owner[r] = p.id }
+        }
+        let mains = rawTrees.filter { $0["main"] as? Bool == true }
+        for p in projs where !p.dirs.isEmpty {
+            for w in mains {
+                guard let r = w["project"] as? String, !r.isEmpty, owner[r] == nil,
+                      let path = w["path"] as? String, !path.isEmpty else { continue }
+                if p.dirs.contains(where: { Self.under(path, $0) }) {
+                    owner[r] = p.id
+                }
+            }
+        }
+
+        var hostRestrict: Set<String>? = nil
+        if selectedSet.count == 1, let onlyId = selectedSet.first, !onlyId.isEmpty {
+            let mainTrees = mains.filter { w in
+                Self.ownerId(
+                    path: (w["path"] as? String) ?? "",
+                    repo: (w["project"] as? String) ?? "",
+                    repoOwner: owner,
+                    namedProjects: projs
+                ) == onlyId
+            }
+            if let cfg = mainTrees.lazy.compactMap({ $0["cfg"] as? [String: Any] }).first,
+               let cfgHosts = cfg["hosts"] as? [String] {
+                hostRestrict = Set(cfgHosts)
+            }
+        }
+
+        self.namedProjects = projs
+        self.repoOwner = owner
+        self.allowedHosts = hostRestrict
+    }
+
+    private static func under(_ path: String, _ dir: String) -> Bool {
+        if dir.hasSuffix("/") { return path.hasPrefix(dir) }
+        return path == dir || path.hasPrefix(dir + "/")
+    }
+
+    private static func ownerId(
+        path: String,
+        repo: String,
+        repoOwner: [String: String],
+        namedProjects: [(id: String, repos: Set<String>, paths: Set<String>, dirs: [String])]
+    ) -> String {
+        if !repo.isEmpty, let id = repoOwner[repo] { return id }
+        if !path.isEmpty {
+            for p in namedProjects where p.paths.contains(path) { return p.id }
+            for p in namedProjects where p.dirs.contains(where: { under(path, $0) }) { return p.id }
+        }
+        return ""
+    }
+
+    /// Owning project id (`""` for No Man's Land) for a workspace or tab.
+    private func ownerId(path: String, repo: String) -> String {
+        Self.ownerId(path: path, repo: repo, repoOwner: repoOwner, namedProjects: namedProjects)
+    }
+
+    func includesWorkspace(path: String, repo: String) -> Bool {
+        selected.contains(ownerId(path: path, repo: repo))
+    }
+
+    func includesTab(ws: String, repo: String) -> Bool {
+        if ws.isEmpty || ws.hasPrefix("@") { return true }
+        return includesWorkspace(path: ws, repo: repo)
+    }
+
+    func includesHost(_ hostName: String, hasOpenTabs: Bool) -> Bool {
+        guard let allowedHosts else { return true }
+        return isLocalHost(hostName) || allowedHosts.contains(hostName) || hasOpenTabs
+    }
+}
+
 // MARK: - Pure Item Builder (Cross-Floor Data Assembly)
 
 enum PaletteBuilder {
     static let groupOrder = ["needs", "tab", "ws", "project", "host", "port", "setting", "This tab", "Commands", "Basement", "Center", "Go to"]
+
+    private static func nonEmpty(_ value: String?) -> String? {
+        value.flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    private static func indexTrees(_ trees: [[String: Any]]) -> (
+        byPath: [String: [String: Any]],
+        byName: [String: [String: Any]],
+        uniqueByName: [String: [String: Any]]
+    ) {
+        var byPath: [String: [String: Any]] = [:]
+        var byName: [String: [String: Any]] = [:]
+        var nameCounts: [String: Int] = [:]
+        for t in trees {
+            if let p = t["path"] as? String, !p.isEmpty { byPath[p] = t }
+            if let n = t["name"] as? String, !n.isEmpty {
+                byName[n] = t
+                nameCounts[n, default: 0] += 1
+            }
+        }
+        let uniqueByName = byName.filter { nameCounts[$0.key] == 1 }
+        return (byPath, byName, uniqueByName)
+    }
+
+    private static func indexPucks(_ pucks: [[String: Any]]) -> [String: [String: Any]] {
+        var byPath: [String: [String: Any]] = [:]
+        for p in pucks {
+            if let path = p["path"] as? String, !path.isEmpty { byPath[path] = p }
+        }
+        return byPath
+    }
+
+    private static func repoOf(
+        ws: String,
+        fallbackRepo: String?,
+        puckByPath: [String: [String: Any]],
+        treeByPath: [String: [String: Any]]
+    ) -> String {
+        nonEmpty(puckByPath[ws]?["repo"] as? String)
+            ?? nonEmpty(treeByPath[ws]?["project"] as? String)
+            ?? nonEmpty(fallbackRepo)
+            ?? ""
+    }
 
     static func groupTitle(_ group: String) -> String {
         switch group {
@@ -386,43 +567,74 @@ enum PaletteBuilder {
         currentFloor: String,
         settingsMac: [(String, String, String)],
         settingsGl: [(String, String, String)],
-        liveHostMetrics: [String: HostMetricsSnapshot] = [:]
+        liveHostMetrics: [String: HostMetricsSnapshot] = [:],
+        selectedProjects: [String]? = nil,
+        configuredProjects: [[String: Any]] = []
     ) -> [PaletteItem] {
         var out: [PaletteItem] = []
 
-        // Index trees by path & name so we merge puck + tree metadata cleanly.
         let rawTrees = (treesObj?["trees"] as? [[String: Any]]) ?? []
-        var treeByPath: [String: [String: Any]] = [:]
-        var treeByName: [String: [String: Any]] = [:]
-        for t in rawTrees {
-            if let p = t["path"] as? String, !p.isEmpty { treeByPath[p] = t }
-            if let n = t["name"] as? String, !n.isEmpty { treeByName[n] = t }
-        }
-        var puckByPath: [String: [String: Any]] = [:]
-        for p in pucks {
-            if let path = p["path"] as? String, !path.isEmpty { puckByPath[path] = p }
-        }
+        let projectScope = PaletteProjectScope(
+            selectedProjects: selectedProjects,
+            savedProjects: savedProjects,
+            configuredProjects: configuredProjects,
+            rawTrees: rawTrees
+        )
 
-        // Index open tabs by workspace path for preview facts & lastLines.
+        // Index full trees & pucks first so project classification can inherit repo metadata before filtering.
+        let allTrees = indexTrees(rawTrees)
+        let allPuckByPath = indexPucks(pucks)
+
+        let visiblePucks: [[String: Any]] = projectScope.map { scope in
+            pucks.filter { p in
+                let path = p["path"] as? String ?? ""
+                let name = p["name"] as? String ?? ""
+                let matchedTree = !path.isEmpty ? allTrees.byPath[path] : (!name.isEmpty ? allTrees.uniqueByName[name] : nil)
+                let effectivePath = !path.isEmpty ? path : ((matchedTree?["path"] as? String) ?? "")
+                let repo = nonEmpty(p["repo"] as? String) ?? nonEmpty(matchedTree?["project"] as? String) ?? ""
+                return scope.includesWorkspace(path: effectivePath, repo: repo)
+            }
+        } ?? pucks
+
+        let visibleTrees: [[String: Any]] = projectScope.map { scope in
+            rawTrees.filter { t in
+                scope.includesWorkspace(path: t["path"] as? String ?? "", repo: (t["project"] as? String) ?? "")
+            }
+        } ?? rawTrees
+
+        // Index visible trees & pucks so out-of-scope workspaces cannot shadow or merge onto in-scope ones.
+        let visTrees = indexTrees(visibleTrees)
+        let treeByPath = visTrees.byPath
+        let treeByName = visTrees.byName
+        let puckByPath = indexPucks(visiblePucks)
+
+        // Filter open tabs by the window's project selection and index by workspace path.
         let rawTabs = (termSnap?["tabs"] as? [[String: Any]]) ?? []
+        let visibleTabs: [[String: Any]] = projectScope.map { scope in
+            rawTabs.filter { t in
+                let ws = t["ws"] as? String ?? ""
+                let repo = repoOf(ws: ws, fallbackRepo: t["repo"] as? String, puckByPath: allPuckByPath, treeByPath: allTrees.byPath)
+                return scope.includesTab(ws: ws, repo: repo)
+            }
+        } ?? rawTabs
         var tabsByWs: [String: [[String: Any]]] = [:]
-        for t in rawTabs {
+        for t in visibleTabs {
             let ws = t["ws"] as? String ?? ""
             tabsByWs[ws, default: []].append(t)
         }
 
-        // 1. Workspaces & MRs (merge pucks + any non-dir trees not already in pucks)
+        // 1. Workspaces & MRs (merge visible pucks + any non-dir visible trees not already in pucks)
         var seenWsPaths = Set<String>()
         var seenWsNames = Set<String>()
         var wsRecords: [(puck: [String: Any]?, tree: [String: Any]?)] = []
-        for p in pucks {
+        for p in visiblePucks {
             let path = p["path"] as? String ?? ""
             let name = p["name"] as? String ?? ""
             if !path.isEmpty { seenWsPaths.insert(path) }
             if !name.isEmpty { seenWsNames.insert(name) }
             wsRecords.append((p, (!path.isEmpty ? treeByPath[path] : nil) ?? (!name.isEmpty ? treeByName[name] : nil)))
         }
-        for t in rawTrees {
+        for t in visibleTrees {
             let path = t["path"] as? String ?? ""
             let name = t["name"] as? String ?? ""
             if (!path.isEmpty && seenWsPaths.contains(path)) || (!name.isEmpty && seenWsNames.contains(name)) { continue }
@@ -436,7 +648,7 @@ enum PaletteBuilder {
         }
 
         // 2. Basement open tabs (sorted by recency)
-        for t in rawTabs {
+        for t in visibleTabs {
             if let item = buildTabItem(t, puckByPath: puckByPath, treeByPath: treeByPath, primaryHost: primaryHost, localHostLabel: localHostLabel) {
                 out.append(item)
             }
@@ -453,9 +665,10 @@ enum PaletteBuilder {
             sshHosts: sshHosts,
             primaryHost: primaryHost,
             localHostLabel: localHostLabel,
-            rawTrees: rawTrees,
-            rawTabs: rawTabs,
-            hostMetrics: mergedMetrics
+            rawTrees: visibleTrees,
+            rawTabs: visibleTabs,
+            hostMetrics: mergedMetrics,
+            projectScope: projectScope
         ))
 
         // 5. Active forwarded ports
@@ -465,7 +678,22 @@ enum PaletteBuilder {
         out.append(contentsOf: buildSettingsItems(settingsMac: settingsMac, settingsGl: settingsGl, primaryHost: primaryHost))
 
         // 7. Cross-floor + Basement + Saved commands actions
-        out.append(contentsOf: buildActionItems(termSnap: termSnap, currentFloor: currentFloor))
+        let curWs = (termSnap?["curWs"] as? String) ?? ""
+        let curWsRepo = repoOf(
+            ws: curWs,
+            fallbackRepo: rawTabs.first(where: { ($0["ws"] as? String) == curWs })?["repo"] as? String,
+            puckByPath: allPuckByPath,
+            treeByPath: allTrees.byPath
+        )
+        let curWsInScope = projectScope?.includesTab(ws: curWs, repo: curWsRepo) ?? true
+        out.append(contentsOf: buildActionItems(
+            termSnap: termSnap,
+            currentFloor: currentFloor,
+            curWsInScope: curWsInScope,
+            projectScope: projectScope,
+            allPuckByPath: allPuckByPath,
+            allTreeByPath: allTrees.byPath
+        ))
 
         return out
     }
@@ -507,7 +735,7 @@ enum PaletteBuilder {
         let isNeeds = status?.tone == .needs || status?.tone == .crashed
         let group = isNeeds ? "needs" : "ws"
 
-        let repo = (puck?["repo"] as? String) ?? (tree?["project"] as? String) ?? ""
+        let repo = nonEmpty(puck?["repo"] as? String) ?? nonEmpty(tree?["project"] as? String) ?? ""
         let branch = (puck?["branch"] as? String) ?? (tree?["branch"] as? String) ?? ""
         let goal = (puck?["goal"] as? String) ?? (tree?["goal"] as? String) ?? ""
         let why = (puck?["why"] as? String) ?? (tree?["why"] as? String) ?? ""
@@ -666,7 +894,7 @@ enum PaletteBuilder {
         let tree = treeByPath[ws]
         let mr = (puck?["mr"] as? [String: Any]) ?? (tree?["mr"] as? [String: Any])
         let branch = (puck?["branch"] as? String) ?? (tree?["branch"] as? String) ?? ""
-        let repo = (puck?["repo"] as? String) ?? (tree?["project"] as? String) ?? ""
+        let repo = repoOf(ws: ws, fallbackRepo: tab["repo"] as? String, puckByPath: puckByPath, treeByPath: treeByPath)
 
         var fields: [PaletteField] = []
         for t in paneTitles where !t.isEmpty { fields.append(PaletteField(label: "Pane", value: t)) }
@@ -799,18 +1027,26 @@ enum PaletteBuilder {
         localHostLabel: String,
         rawTrees: [[String: Any]],
         rawTabs: [[String: Any]],
-        hostMetrics: [String: HostMetricsSnapshot]
+        hostMetrics: [String: HostMetricsSnapshot],
+        projectScope: PaletteProjectScope?
     ) -> [PaletteItem] {
         var names: [String] = ["local"]
         if !isLocalHost(primaryHost), !names.contains(primaryHost) { names.append(primaryHost) }
         for h in sshHosts where !h.isEmpty && !names.contains(h) { names.append(h) }
 
-        return names.map { h in
+        return names.compactMap { h in
             let local = isLocalHost(h)
             let isPrimary = local ? isLocalHost(primaryHost) : h == primaryHost
             let canonicalTag = "@\(local ? "local" : h)"
             // terminal.html's HOMES uses "" for the primary GREENLIGHT_HOST and "@<name>" for all other hosts.
             let hostKey = isPrimary ? "" : canonicalTag
+            if let projectScope {
+                let hasHostTabs = rawTabs.contains {
+                    let tw = ($0["ws"] as? String) ?? ""
+                    return tw == hostKey || tw == canonicalTag
+                }
+                if !projectScope.includesHost(h, hasOpenTabs: hasHostTabs) { return nil }
+            }
             let title = local ? localHostLabel : h
             let wsCount = rawTrees.filter {
                 let th = ($0["host"] as? String) ?? primaryHost
@@ -977,14 +1213,32 @@ enum PaletteBuilder {
         return macItems + glItems
     }
 
-    private static func buildActionItems(termSnap: [String: Any]?, currentFloor: String) -> [PaletteItem] {
+    private static func buildActionItems(
+        termSnap: [String: Any]?,
+        currentFloor: String,
+        curWsInScope: Bool,
+        projectScope: PaletteProjectScope?,
+        allPuckByPath: [String: [String: Any]],
+        allTreeByPath: [String: [String: Any]]
+    ) -> [PaletteItem] {
         var out: [PaletteItem] = []
 
         // Basement tab-local actions reported by term.paletteSnapshot()
         if let rawActs = termSnap?["actions"] as? [[String: Any]] {
+            let curWsName = curWsInScope ? "" : ((termSnap?["curWsName"] as? String) ?? "")
             for a in rawActs {
                 guard let id = a["id"] as? String, let title = a["title"] as? String else { continue }
                 let group = (a["group"] as? String) ?? "Basement"
+                // When Jump opens from Center over a Basement sitting on an out-of-scope workspace,
+                // omit curWs-bound actions so another project's workspace name never matches or leaks.
+                let curWsBound = group == "This tab" || id == "newTab" || id == "newSet"
+                if !curWsInScope && currentFloor == "center" && curWsBound {
+                    continue
+                }
+                if let scope = projectScope, let targetWs = a["ws"] as? String {
+                    let targetRepo = repoOf(ws: targetWs, fallbackRepo: a["repo"] as? String, puckByPath: allPuckByPath, treeByPath: allTreeByPath)
+                    if !scope.includesTab(ws: targetWs, repo: targetRepo) { continue }
+                }
                 let icon = (a["icon"] as? String) ?? "terminal"
                 let shortcut = (a["shortcut"] as? String) ?? ""
                 let desc = (a["desc"] as? String) ?? ""
@@ -999,7 +1253,9 @@ enum PaletteBuilder {
                     statusTone: nil,
                     shortcut: shortcut,
                     sideNote: "",
-                    searchFields: [PaletteField(label: "Action", value: "\(title) \(desc)")],
+                    // On the Basement or Pipe an out-of-scope tab's actions stay usable, but the workspace
+                    // name inside a description (Split right, Diff, New tab) must not match.
+                    searchFields: [PaletteField(label: "Action", value: "\(title) \(curWsName.isEmpty ? desc : desc.replacingOccurrences(of: curWsName, with: ""))")],
                     facts: shortcut.isEmpty ? [] : [PaletteFact("Shortcut", shortcut)],
                     previewKind: "Action · \(group.lowercased())",
                     previewTitle: desc.isEmpty ? "" : "Description",
@@ -1016,8 +1272,8 @@ enum PaletteBuilder {
             }
         }
 
-        // Saved .greenlight.json commands from Basement snapshot
-        if let rawCmds = termSnap?["commands"] as? [[String: Any]] {
+        // Saved .greenlight.json commands from Basement snapshot (only when its workspace is in this window's projects)
+        if curWsInScope, let rawCmds = termSnap?["commands"] as? [[String: Any]] {
             for c in rawCmds {
                 guard let id = c["id"] as? String, let name = c["name"] as? String, let run = c["run"] as? String else { continue }
                 let isAgent = c["agent"] as? Bool ?? false

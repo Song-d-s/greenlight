@@ -3373,6 +3373,7 @@ const under = (path, d) => path === d || path?.startsWith(d + "/");
 // put the worktree; only a tree whose repo is in none goes by its own folder
 const projOf = w => (w.project ? repoOwners.get(w.project) : undefined) ?? allP.find(p => p.dirs.some(d => under(w.path, d)));
 const inView = w => !activeOnly() || activeOnly().includes(projOf(w)?.id ?? "");
+const tabInView = t => !activeOnly() || !t.ws || t.ws[0] === "@" || inView(wsInfo(t.ws) || {path: t.ws, project: made.get(t.ws) || ""});
 const DIR_OK = d => /^\/[\w./@+-]{1,300}$/.test(d) && !d.includes("..");  // as the app's paneWhere
 // what this window lists: in-view trees, plus each in-view project's folders that aren't a tree already
 const visTrees = () => [...trees.filter(inView), ...allP.filter(p => !activeOnly() || activeOnly().includes(p.id)).flatMap(p => p.dirs)
@@ -4148,7 +4149,7 @@ const setTitle = () => { const t = $("shead").querySelector(".ttl");
     }
     msg.list = [...allP, undefined].map(p => {
       const id = p?.id ?? "", repos = reposOf(p).filter(r => !split.has(r));
-      return {id, name: p ? p.name : NML, color, repos, ...(groups.get(id) ?? {paths: [], busy: 0})};
+      return {id, name: p ? p.name : NML, color, repos, dirs: p ? p.dirs : [], ...(groups.get(id) ?? {paths: [], busy: 0})};
     });
   }
   post(msg);
@@ -4467,6 +4468,7 @@ function paletteSnapshot(){
       name: shown(tabName(x)),
       ws: x.ws || "",
       wsName: wsName(x.ws),
+      repo: wsInfo(x.ws)?.project || made.get(x.ws) || "",
       set: String(x.set),
       active: x === cur,
       bell: ps.some(p => p.st === "wait" || p.bell),
@@ -4599,7 +4601,7 @@ function palAll(){
     return {kind: "ws", group: b?.[1] === "o" ? "needs" : "ws", main: w.name, sub: [projOf(w)?.name || w.project, w.branch].filter(Boolean).join(" · "),
       icon: b ? g16(b[2], `k-${b[1]}`, b[0], 15) : g16(G.branch, "", "Idle", 15), pill: b, ws: w.path, w: w.dir ? null : w, go: () => openWs(w.path)} });
   return [...ws.filter(x => x.group === "needs"),
-    ...[...tabs].sort((a, b) => b.used - a.used).map(x => { const n = strip.indexOf(x);
+    ...tabs.filter(tabInView).sort((a, b) => b.used - a.used).map(x => { const n = strip.indexOf(x);
       return {kind: "tab", group: "tab", main: shown(tabName(x)), sub: wsName(x.ws), icon: paneIcon(x.focus, 15), key: n >= 0 && n < 9 ? "⌘" + (n + 1) : "", ws: x.ws, tab: x, w: wsInfo(x.ws), go: () => show(x)} }),
     ...ws.filter(x => x.group === "ws"),
     ...homes().map(h => ({kind: "host", group: "host", main: wsName(h), sub: hostOf(h) === "local" ? "this Mac" : "", icon: I.host(16), ws: h, go: () => openWs(h)}))];
@@ -4608,7 +4610,8 @@ const histFree = () => $("dlg").hidden && $("pal").hidden && !editing && !docume
 // Back and Forward, in both palettes, while each has somewhere to go
 const histActs = () => [[-1, "histBack", "Back", "chevron-left", "⌥⌘["], [1, "histForward", "Forward", "chevron-right", "⌥⌘]"]].map(([d, id, title, icon, shortcut]) => {
   const t = histNext(d), n = t && shown(tabName(t)), w = t && wsName(t.ws);  // a tab named after its workspace says it once
-  return t && {d, id, group: "Go to", title, icon, shortcut, desc: `${title} to ${n}${t.ws !== curWs && w !== n ? ` in ${w}` : ""}, the terminal you were on.`} }).filter(Boolean);
+  return t && {d, id, group: "Go to", title, icon, shortcut, ws: t.ws || "", repo: wsInfo(t.ws)?.project || made.get(t.ws) || "",
+    desc: `${title} to ${n}${t.ws !== curWs && w !== n ? ` in ${w}` : ""}, the terminal you were on.`} }).filter(Boolean);
 function palActs(){
   const up = ico("arrow-up", 16), gear = ico("settings", 16), side = document.body.classList.contains("noside");
   return [
@@ -4627,14 +4630,14 @@ function palActs(){
     cur && ["This tab", "Clear", ico("clear", 16), "⌘K", "Clears the screen and scrollback; the shell draws its prompt again.", () => clearPane(cur.focus)],
     wsInfo(curWs)?.ade && ["This tab", "Diff…", ico("diff", 16), "", `What ${wsName(curWs)} changes; click a line to leave Claude a note.`, () => diffOpen(curWs)],
     wsInfo(curWs)?.ade && ["This tab", `Open in ${EDITOR}`, I.edit(16), "", "Zed, Cursor or VS Code, whichever you have; over ssh for a remote host.", () => post({cmd: "edit", ws: curWs})],
-    ...cmdsOf(curWs).map(c => ["Commands", c.name, c.agent ? agentIcon(defAgent, 16) : I.shell(16), "", c.agent ? `Pastes into ${wsName(curWs)}'s ${agentLabel(defAgent)} for you to send.` : "Runs in a new tab.",
+    ...(curWs && tabInView({ws: curWs}) ? cmdsOf(curWs) : []).map(c => ["Commands", c.name, c.agent ? agentIcon(defAgent, 16) : I.shell(16), "", c.agent ? `Pastes into ${wsName(curWs)}'s ${agentLabel(defAgent)} for you to send.` : "Runs in a new tab.",
       () => c.agent ? toAgent(curWs, c.run) : newTab(curWs, c.run), {sub: c.run, side: c.agent ? `Paste into ${agentLabel(defAgent)}` : "Run in new tab", cmd: c}]),  // .greenlight.json "commands": [{name, run, agent?}]
     ["Basement", "New workspace…", I.plus(16), "", `A git worktree on a new branch: its repo's setup runs, then ${agentLabel(defAgent)} starts on the goal.`, newWsDialog],
     ["Basement", "New tab", I.plus(16), "⌘T", `A shell in ${wsName(curWs)}, in the set of tabs you're in.`, () => newTab()],
     ["Basement", "New set of tabs in this workspace", I.plus(16), "", "A fresh tab strip in the same workspace; the set you're in stays as it is.", () => newTab(curWs, undefined, true)],
     ["Basement", side ? "Show the sidebar (the Basement)" : "Hide the sidebar (the Pipe)", I.sidebar(16), "⌘B", "Slides the sidebar in or out.", () => toggleSide()],
     ["Basement", "Rename this Mac…", I.edit(16), "", `How ${LOCALNAME} shows in Hosts. Empty: its hostname.`, renameLocal],
-    ...histActs().map(a => ["Go to", a.title, ico(a.icon, 16), a.shortcut, a.desc, () => histGo(a.d)]),
+    ...histActs().filter(tabInView).map(a => ["Go to", a.title, ico(a.icon, 16), a.shortcut, a.desc, () => histGo(a.d)]),
     ["Go to", "Greenlight Center", up, "", "Rides up to the dashboard and the chat.", () => post({cmd: "up"})],
     ["Go to", "Settings", gear, "⌘,", "Opens Settings over the floor you're on.", () => post({cmd: "settings"})],
   ].filter(Boolean).map(([where, main, icon, key, desc, go, more]) => ({kind: "act", group: "act", where, main, sub: "", icon, key, desc, go, ...more}));
@@ -4714,7 +4717,7 @@ function palPv(it){
     if (it.tab) f("Workspace", wsName(it.ws));
     if (w) { if (it.tab) { f("Project", projOf(w)?.name || w.project); f("Branch", w.branch) }  // a workspace's row already says both
       if (m) { f("MR", `${m.ref} · ${m.draft ? "draft" : m.state}`); f("Title", m.title); m.state === "opened" && CI[m.pipeline] && f("CI", CI[m.pipeline][2] + (jobs.length ? ": " + jobs.join(", ") : ""), "k-" + CI[m.pipeline][0]) } }
-    if (home) { f("Workspaces", String(visTrees().filter(x => hostOf(x.path) === hh).length)); f("Tabs", `${tabs.filter(x => hostOf(x.ws) === hh).length} open`); hh === "local" && f("Rename", "> Rename this Mac") }
+    if (home) { f("Workspaces", String(visTrees().filter(x => hostOf(x.path) === hh).length)); f("Tabs", `${tabs.filter(x => tabInView(x) && hostOf(x.ws) === hh).length} open`); hh === "local" && f("Rename", "> Rename this Mac") }
     else f("Host", hh === "local" ? LOCALNAME : hh);
     if (home) ;
     else if (it.tab) { const st = setTabs(it.tab); f("Tabs", `set ${sets.indexOf(it.tab.set) + 1} · tab ${st.indexOf(it.tab) + 1} of ${st.length}`) }
