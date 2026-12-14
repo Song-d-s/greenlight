@@ -5161,3 +5161,427 @@ def test_chief_compact_rejects_uncaptured_or_stale_session(gl_home, chief_stream
     os.utime(path, ns=(newer, newer))  # session advanced while the previous cache could neither be replaced nor removed
     chat.dispatch(["compact", "--model", "codex"])
     assert not events[-1]["ok"] and chat.session("codex") == "codex-private"
+
+
+def test_chat_uses_next_subscription_and_separate_resume_file(gl_home, monkeypatch):
+    import greenlight
+    import harness
+
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"codex": {"subscriptions": [
+        {"id": "a", "home": str(gl_home / "codex-a")},
+        {"id": "b", "home": str(gl_home / "codex-b")},
+    ]}})
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["codex"])
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+    harness.record_limit("codex#a", "You've hit your usage limit")
+    ordered, proactive = chat._chat_candidates("codex", None, False)
+    assert proactive and ordered[0][0] == "codex#b"
+    chat.TURN["subscription"] = "b"
+    assert chat.session_path("codex").endswith("session_codex.62" + chat.scope_suffix())
+    chat.TURN.pop("subscription", None)
+
+
+@pytest.mark.parametrize("second", ["b", "owner_claude", "codex", "window"])
+def test_approval_and_compact_resume_the_subscription_that_answered(gl_home, monkeypatch, second):
+    import dash, greenlight
+
+    monkeypatch.setattr(chat, "DIR", str(gl_home / "chat"))
+    monkeypatch.setattr(chat, "PIDFILE", str(gl_home / "pid"))
+    monkeypatch.delenv("GREENLIGHT_ONLY", raising=False)
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"claude": {"subscriptions": [
+        {"id": "a", "config_dir": str(gl_home / "claude-a")},
+        {"id": second, "config_dir": str(gl_home / "claude-b")},
+    ]}})
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude"])
+    monkeypatch.setattr(dash, "board", lambda **kw: ("", dash.BoardAllow()))
+    monkeypatch.setattr(chat, "emit", lambda **e: e)
+    seen = []
+
+    def fake_run(cmd, engine, text, norm, **kw):
+        sub = chat.TURN["subscription"]
+        seen.append((sub, chat.session(engine)))
+        if len(seen) == 1:
+            return None, "Please run /login"
+        norm.reply = "Done."
+        norm.pending_done = {"e": "done", "ok": True, "text": norm.reply, "context": 0, "window": None, "ms": None}
+        return "session-b", None
+
+    monkeypatch.setattr(chat, "run", fake_run)
+    chat.session("codex", "legacy-codex", subscription="default")
+    chat.turn("Start", "claude-haiku-5-5", None)
+    assert seen[:2] == [("a", None), (second, None)]
+    assert chat.session_owner("claude") == second
+    chat.turn("Approved", "claude-haiku-5-5", None, allow=("Bash(echo *)",))
+    assert seen[2] == (second, "session-b")
+    chat.dispatch(["compact", "--model", "claude-haiku-5-5"])
+    assert seen[3] == (second, "session-b")
+    assert chat.session("codex", subscription="default") == "legacy-codex"
+    chat.clear_chat()
+    assert chat.session_owner("claude") is None
+
+
+def test_chat_same_login_model_cap_emits_one_fallback(gl_home, monkeypatch):
+    import greenlight
+
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"claude": {"subscriptions": [{"id": "a", "config_dir": str(gl_home)}]}})
+    monkeypatch.setattr(chat, "TURN", {"fallbacks": ["claude:sonnet"]})
+    monkeypatch.setattr(chat.harness, "installed", lambda engine: True)
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+    events, diagnostics = [], []
+    monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
+    monkeypatch.setattr(chat.harness, "_emit_fallback", lambda *args: diagnostics.append(args))
+    chat.harness.record_limit("claude#a", "Usage limit reached on this model", model="opus")
+    ordered, proactive = chat._chat_candidates("claude:opus", None, False)
+    assert proactive and ordered == [("claude#a", "sonnet", None)]
+    assert len(events) == len(diagnostics) == 1
+    assert events[0]["e"] == "fallback" and events[0]["model"] == "sonnet"
+
+
+def test_approval_requires_issuing_login_even_without_session(gl_home, monkeypatch):
+    import greenlight
+
+    _isolate_approvals(gl_home, monkeypatch)
+    monkeypatch.setattr(chat, "TURN", {})
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+    profiles = [{"id": sub, "home": str(gl_home / sub)} for sub in ("a", "b")]
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"codex": {"subscriptions": profiles}})
+    events, seen = [], []
+    monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
+
+    def run(cmd, engine, text, norm, **kwargs):
+        seen.append((chat.TURN["run_env"]["CODEX_HOME"], text))
+        if len(seen) == 1:
+            return None, "Please run /login"
+        if len(seen) == 2:
+            norm.denials = [{"tool_name": "Bash", "tool_input": {"command": "echo approved-on-b"}}]
+            return None, "provider stopped"
+        norm.reply = "ok"
+        norm.pending_done = {"e": "done", "ok": True, "text": "ok"}
+        return "b-session", None
+
+    monkeypatch.setattr(chat, "run", run)
+    chat.turn("check", "codex", None, fallbacks=[])
+    aid = next(e["items"][0]["id"] for e in events if e["e"] == "approval")
+    removed = profiles.pop()
+    chat.turn("Approved", "codex", None, approve_ids=[aid])
+    assert "subscription" in events[-1]["text"] and aid in chat._load_approvals()
+    profiles.append(removed)
+    chat.harness.record_limit("codex#b", "5-hour limit reached")
+    chat.turn("Approved", "codex", None, approve_ids=[aid])
+    assert "usage limit" in events[-1]["text"] and aid in chat._load_approvals()
+    assert len(seen) == 2 and not any(e["e"] == "approval_accepted" for e in events)
+    chat.harness.clear_limit("codex#b")
+    chat.turn("Approved", "codex", None, approve_ids=[aid])
+    assert len(seen) == 3 and seen[2][0] == removed["home"] and "(exit 0)\napproved-on-b" in seen[2][1]
+
+
+def test_compact_never_uses_legacy_session_for_named_login(gl_home, monkeypatch):
+    import greenlight
+
+    _isolate_approvals(gl_home, monkeypatch)
+    monkeypatch.setattr(chat, "TURN", {})
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"claude": {"subscriptions": [{"id": "a", "config_dir": str(gl_home)}]}})
+    chat.session("claude", "old-session", subscription="default")
+    events = []
+    monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
+    monkeypatch.setattr(chat, "turn", lambda *a, **kw: pytest.fail("compacted an unrelated profile"))
+    chat.dispatch(["compact", "--model", "claude-haiku-5-5"])
+    assert events[-1]["text"] == "Nothing to compact yet."
+
+
+def test_compact_keeps_the_legacy_session_of_the_login_in_the_default_directory(gl_home, monkeypatch, tmp_path):
+    # listing ~/.claude itself as a login: the pre-subscription session ran there, so Chief keeps it (and Compact finds it)
+    import greenlight
+
+    _isolate_approvals(gl_home, monkeypatch)
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    monkeypatch.setattr(chat, "TURN", {})
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"claude": {"subscriptions": [
+        {"id": "other", "config_dir": "~/.claude-two"}, {"id": "me", "config_dir": "~/.claude"}]}})
+    chat.session("claude", "old-session", subscription="default")
+    os.utime(chat.session_path("claude", "default"), ns=(1_000_000_000, 1_000_000_000))
+    compacted = []
+    monkeypatch.setattr(chat, "emit", lambda **e: pytest.fail(f"nothing to compact: {e}"))
+    monkeypatch.setattr(chat, "turn", lambda *a, **kw: compacted.append(kw))
+    chat.dispatch(["compact", "--model", "claude-haiku-5-5"])
+    assert compacted == [{"compact": True}]
+    assert os.stat(chat.session_path("claude", "me")).st_mtime_ns == 1_000_000_000, "Compact's stamp: the same session"
+    assert chat.session("claude", subscription="me") == "old-session" and chat.session_owner("claude") == "me"
+    assert chat.session("claude", subscription="other") is None
+    assert chat.session("claude", subscription="default") is None, "moved, not copied: Compact can't be undone by a copy"
+    chat.session("claude", "another", subscription="default")
+    with chat.scope_lock():
+        chat.adopt_legacy_login_session_unlocked()  # once only: a session the login already holds is never replaced
+    assert chat.session("claude", subscription="me") == "old-session"
+    with open(os.path.join(chat.DIR, "session_owner_claude"), "w") as fh:
+        fh.write("removed")  # an owner since taken out of Settings names no login: still never over me's own session
+    with chat.scope_lock():
+        chat.adopt_legacy_login_session_unlocked()
+    assert chat.session("claude", subscription="me") == "old-session" and chat.session("claude", subscription="default") == "another"
+
+
+def test_a_live_login_s_conversation_is_never_replaced_by_the_legacy_one(gl_home, monkeypatch, tmp_path):
+    # Chief already runs on another login: listing ~/.claude later must not make the stale pre-subscription session its own
+    import greenlight
+
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    monkeypatch.setattr(chat, "TURN", {})
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"claude": {"subscriptions": [
+        {"id": "other", "config_dir": "~/.claude-two"}, {"id": "me", "config_dir": "~/.claude"}]}})
+    chat.session("claude", "stale", subscription="default")
+    chat.session("claude", "live", subscription="other")
+    chat._write_private(os.path.join(chat.DIR, "session_owner_claude"), "other")
+    with chat.scope_lock():
+        chat.adopt_legacy_login_session_unlocked()
+    assert chat.session_owner("claude") == "other" and chat.session("claude", subscription="me") is None
+
+
+def test_no_legacy_session_moves_under_a_running_turn(gl_home, monkeypatch, tmp_path):
+    # a turn started before ~/.claude was listed saves its session where it started: moving it under that turn strands it
+    import greenlight
+
+    _isolate_approvals(gl_home, monkeypatch)
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    monkeypatch.setattr(chat, "TURN", {})
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"claude": {"subscriptions": [{"id": "me", "config_dir": "~/.claude"}]}})
+    chat.session("claude", "old-session", subscription="default")
+    os.makedirs(chat.DIR, exist_ok=True)
+    with open(os.path.join(chat.DIR, chat.ACTIVE_TURN), "w") as fh:
+        json.dump({"pid": os.getpid(), "birth": chat.auto.process_start(os.getpid())}, fh)
+    monkeypatch.setattr(chat, "emit", lambda **e: None)
+    monkeypatch.setattr(chat, "turn", lambda *a, **kw: None)
+    chat.dispatch(["compact", "--model", "claude-haiku-5-5"])
+    with chat.scope_lock():
+        assert chat._check_turn_ready_unlocked(os.path.join(chat.DIR, chat.ACTIVE_TURN), None, ())[1] == \
+            "Another message is still running in this chat."
+    assert chat.session("claude", subscription="default") == "old-session" and chat.session_owner("claude") is None
+
+
+def test_another_login_s_session_still_marks_the_window_s_history_unknown(gl_home, monkeypatch):
+    # with no scope on record, any login's resumable session may remember a workspace since removed from the window
+    import greenlight
+
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"codex": {"subscriptions": [
+        {"id": "work", "home": str(gl_home / "cw")}, {"id": "personal", "home": str(gl_home / "cp")}]}})
+    monkeypatch.setattr(chat, "TURN", {"subscription": "personal"})
+    assert chat._history_scope({}) == set()
+    monkeypatch.setenv("GREENLIGHT_ONLY", json.dumps({"repos": ["octo/app"]}))
+    chat.session("codex", "window-session", subscription="work")  # the scoped window's session: not this chat's
+    monkeypatch.delenv("GREENLIGHT_ONLY")
+    assert chat._history_scope({}) == set()
+    chat.session("codex", "work-session", subscription="work")
+    assert chat._history_scope({}) == {chat.UNKNOWN_SCOPE}
+
+
+def test_chief_resumes_its_legacy_session_on_the_login_in_the_default_directory(gl_home, chief_stream, monkeypatch, tmp_path):
+    import greenlight
+
+    calls, _ = chief_stream
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"claude": {"subscriptions": [{"id": "me", "config_dir": "~/.claude"}]}})
+    chat.session("claude", "old-claude-sid", subscription="default")
+    chat.turn("go on", "claude", None)
+    assert "old-claude-sid" in calls[-1][1], "the first turn after listing ~/.claude resumes the conversation it ran"
+
+
+def test_chief_compact_after_a_failover_starts_every_login_fresh(gl_home, chief_stream, monkeypatch):
+    """Turn 1 on login a, a capped, turn 2 on b, a free again: Compact promised a fresh session, so the next turn on a
+    resumes nothing, and an exchange a's own session saw is never sent back to it."""
+    import greenlight
+    import harness
+
+    calls, events = chief_stream
+    stream_run = chat.run
+    monkeypatch.setattr(chat, "run", lambda *a, **kw: (lambda sid, err: (sid and f"sid-{chat.TURN['subscription']}", err))(
+        *stream_run(*a, **kw)))
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"codex": {"subscriptions": [
+        {"id": "a", "home": str(gl_home / "codex-a")}, {"id": "b", "home": str(gl_home / "codex-b")}]}})
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+    chat.turn("remember orchid", "codex", None)
+    harness.record_limit("codex#a", "You've hit your usage limit")
+    chat.turn("remember tulip", "codex", None)
+    os.utime(chat.session_path("codex", "b"), ns=(1, 1))  # a coarse clock can't put lily's write in tulip's tick
+    harness.clear_limit("codex#a")
+    chat.turn("remember lily", "codex", None)  # back on a: sid-a saw orchid, not tulip
+    assert "sid-a" in calls[-1][1] and "tulip" in calls[-1][2] and "orchid" not in calls[-1][2]
+    chat.TURN.clear()
+    chat.dispatch(["compact", "--model", "codex"])
+    assert events[-1]["ok"], events[-1]
+    assert chat.session("codex", subscription="a") is None and chat.session("codex", subscription="b") is None
+    chat.turn("continue", "codex", None)
+    assert chat.TURN["subscription"] == "a" and not any(s in str(calls[-1][1]) for s in ("sid-a", "sid-b"))
+    assert all(word in calls[-1][2] for word in ("orchid", "tulip", "lily")), "a fresh session gets the recent exchanges"
+
+
+def test_chief_compact_also_starts_a_removed_login_fresh(gl_home, chief_stream, monkeypatch):
+    """A login taken off the list keeps its session file: Compact clears it too, or listing it again resumes it."""
+    import greenlight
+    import harness
+
+    chief_stream[0].clear()
+    logins = [{"id": "a", "home": str(gl_home / "codex-a")}, {"id": "b", "home": str(gl_home / "codex-b")}]
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"codex": {"subscriptions": logins}})
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+    chat.session("codex", "sid-a", subscription="a")
+    os.utime(chat.session_path("codex", "a"), ns=(1, 1))  # older than b's turn even on a coarse clock
+    harness.record_limit("codex#a", "You've hit your usage limit")
+    chat.turn("remember orchid", "codex", None)
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"codex": {"subscriptions": logins[1:]}})
+    chat.TURN.clear()
+    chat.dispatch(["compact", "--model", "codex"])
+    assert chief_stream[1][-1]["ok"] and chat._session_files("codex") == [chat.session_path("codex", "default")]
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"codex": {"subscriptions": logins}})
+    assert chat.session("codex", subscription="a") is None
+
+
+def test_chief_compact_after_removing_the_login_that_ran_last(gl_home, chief_stream, monkeypatch):
+    """Turn 1 on a, turn 2 fails over to b, then b is taken off the list: Compact still starts every login fresh, so the
+    next turn on a resumes nothing."""
+    import greenlight
+    import harness
+
+    calls, events = chief_stream
+    stream_run = chat.run
+    monkeypatch.setattr(chat, "run", lambda *a, **kw: (lambda sid, err: (sid and f"sid-{chat.TURN['subscription']}", err))(
+        *stream_run(*a, **kw)))
+    logins = [{"id": "a", "home": str(gl_home / "codex-a")}, {"id": "b", "home": str(gl_home / "codex-b")}]
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"codex": {"subscriptions": logins}})
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+    chat.turn("remember orchid", "codex", None)
+    os.utime(chat.session_path("codex", "a"), ns=(1, 1))  # older than tulip's write even on a coarse clock
+    harness.record_limit("codex#a", "You've hit your usage limit")
+    chat.turn("remember tulip", "codex", None)
+    assert chat.session_owner("codex") == "b"
+    harness.clear_limit("codex#a")
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"codex": {"subscriptions": logins[:1]}})
+    chat.TURN.clear()
+    chat.dispatch(["compact", "--model", "codex"])
+    assert events[-1]["ok"] and events[-1]["text"].startswith("Compacted"), events[-1]
+    assert chat._session_files("codex") == [chat.session_path("codex", "default")]
+    chat.turn("continue", "codex", None)
+    assert chat.TURN["subscription"] == "a" and not any(s in str(calls[-1][1]) for s in ("sid-a", "sid-b"))
+    assert all(word in calls[-1][2] for word in ("orchid", "tulip")), "a fresh session gets the recent exchanges"
+
+
+def test_chief_compact_refuses_when_the_newest_session_saved_no_context(gl_home, chief_stream, monkeypatch):
+    """The stamp check follows the newest session file: an older login's matching stamp can't enable a stale Compact."""
+    import greenlight
+
+    _, events = chief_stream
+    logins = [{"id": "a", "home": str(gl_home / "codex-a")}, {"id": "b", "home": str(gl_home / "codex-b")}]
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"codex": {"subscriptions": logins}})
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+    chat.turn("remember orchid", "codex", None)  # a's session; the continuation holds its stamp
+    chat.session("codex", "sid-b-unsaved", subscription="b")  # b ran after it without saving context
+    stamp_a = os.stat(chat.session_path("codex", "a")).st_mtime_ns
+    os.utime(chat.session_path("codex", "b"), ns=(stamp_a + 10**9, stamp_a + 10**9))
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"codex": {"subscriptions": logins[:1]}})
+    chat.TURN.clear()
+    chat.dispatch(["compact", "--model", "codex"])
+    assert not events[-1]["ok"] and "Send a message first" in events[-1]["text"], events[-1]
+    assert chat.session("codex", subscription="a")
+
+
+def test_chief_compact_refuses_when_two_sessions_share_the_newest_mtime(gl_home, chief_stream, monkeypatch):
+    """A coarse clock can give two logins' files one mtime: which ran last is unknown, so Compact fails closed."""
+    import greenlight
+
+    _, events = chief_stream
+    logins = [{"id": "z", "home": str(gl_home / "codex-z")}, {"id": "a", "home": str(gl_home / "codex-a")}]
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"codex": {"subscriptions": logins}})
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+    chat.turn("remember orchid", "codex", None)  # z's session; the continuation holds its stamp
+    chat.session("codex", "sid-a-unsaved", subscription="a")  # a's file sorts before z's: a path tie-break picks z
+    tick = os.stat(chat.session_path("codex", "z")).st_mtime_ns
+    os.utime(chat.session_path("codex", "a"), ns=(tick, tick))
+    chat.TURN.clear()
+    chat.dispatch(["compact", "--model", "codex"])
+    assert not events[-1]["ok"] and "Send a message first" in events[-1]["text"], events[-1]
+    assert chat.session("codex", subscription="a") == "sid-a-unsaved"
+
+
+def _claude_compact_rig(gl_home, monkeypatch):
+    """Claude Compact turns with a fake run that records (login, session) and keeps the session it resumed."""
+    import dash, greenlight
+
+    _isolate_approvals(gl_home, monkeypatch)
+    monkeypatch.setattr(chat, "TURN", {})
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude"])
+    monkeypatch.setattr(dash, "board", lambda **kw: ("", dash.BoardAllow()))
+    monkeypatch.setattr(chat, "emit", lambda **e: e)
+    seen = []
+
+    def fake_run(cmd, engine, text, norm, **kw):
+        seen.append((chat.TURN["subscription"], chat.session(engine)))
+        norm.reply = "Done."
+        norm.pending_done = {"e": "done", "ok": True, "text": norm.reply, "context": 0, "window": None, "ms": None}
+        return chat.session(engine), None
+
+    monkeypatch.setattr(chat, "run", fake_run)
+    return seen
+
+
+def test_claude_compact_after_removing_the_login_that_ran_last(gl_home, monkeypatch):
+    """Claude compacts natively, so with the login that ran last taken off the list it compacts a listed login's session."""
+    import greenlight
+
+    seen = _claude_compact_rig(gl_home, monkeypatch)
+    logins = [{"id": sub, "config_dir": str(gl_home / f"claude-{sub}")} for sub in ("a", "b", "c")]
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"claude": {"subscriptions": logins}})
+    chat.session("claude", "session-b", subscription="b")
+    chat.session("claude", "session-c", subscription="c")
+    chat._write_private(os.path.join(chat.DIR, "session_owner_claude" + chat.scope_suffix()), "c")
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"claude": {"subscriptions": logins[:2]}})
+    assert chat.session_owner("claude") is None
+    chat.dispatch(["compact", "--model", "claude-haiku-5-5"])
+    assert seen == [("b", "session-b")], "a, first in the list, has no session to compact"
+    chat.harness.record_limit("claude#b", "You've hit your usage limit")
+    chat._write_private(os.path.join(chat.DIR, "session_owner_claude" + chat.scope_suffix()), "c")  # the compact turn made b owner
+    chat.TURN.clear()
+    chat.dispatch(["compact", "--model", "claude-haiku-5-5"])
+    assert seen == [("b", "session-b")] * 2, "a capped login holding the session still compacts, as an owner would"
+
+
+def test_claude_compact_of_a_legacy_session_while_capped(gl_home, monkeypatch):
+    """No subscriptions list and no owner marker yet: a capped Claude still compacts the window's own session."""
+    seen = _claude_compact_rig(gl_home, monkeypatch)
+    chat.session("claude", "legacy-session", subscription="default")
+    chat.harness.record_limit("claude", "You've hit your usage limit")
+    chat.dispatch(["compact", "--model", "claude-haiku-5-5"])
+    assert seen == [("", "legacy-session")]
+
+
+def test_chief_sends_no_exchange_back_to_the_legacy_session_it_adopts(gl_home, chief_stream, monkeypatch, tmp_path):
+    """Listing ~/.claude moves the window's session to that login: it already saw its own exchanges."""
+    import greenlight
+
+    calls, _ = chief_stream
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+    chat.turn("remember orchid", "codex", None)
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"codex": {"subscriptions": [{"id": "me", "home": "~/.codex"}]}})
+    chat.turn("go on", "codex", None)
+    assert chat.TURN["subscription"] == "me" and "codex-private" in str(calls[-1][1]) and "orchid" not in calls[-1][2]
+
+
+def test_chief_compact_restarts_the_session_of_the_login_that_ran_it(gl_home, chief_stream, monkeypatch):
+    import greenlight
+    import harness
+
+    calls, events = chief_stream
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"codex": {"subscriptions": [
+        {"id": "a", "home": str(gl_home / "codex-a")},
+        {"id": "b", "home": str(gl_home / "codex-b")},
+    ]}})
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+    harness.record_limit("codex#a", "You've hit your usage limit")
+    chat.turn("remember orchid", "codex", None)
+    assert chat.session("codex", subscription="b") == "codex-private" and chat.session("codex", subscription="a") is None
+    assert chat.session_owner("codex") == "b"
+    chat.TURN.clear()  # `chat.py compact` runs in a fresh process: no login left over from the turn
+    chat.dispatch(["compact", "--model", "codex"])  # #574's fresh-session compact, on the login that holds the session
+    assert events[-1]["ok"] and chat.session("codex", subscription="b") is None
+    chat.turn("continue", "codex", None)
+    assert "codex-private" not in str(calls[-1][1]) and "orchid" in calls[-1][2]

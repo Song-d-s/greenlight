@@ -576,6 +576,23 @@ test("the Basement's footer: the usage meters and their popover; the Pipe has no
   assert.deepEqual(page._errs, []); await page.close();
 });
 
+test("the Basement shows separate subscription resets in one provider popover", async page => {
+  page = await boot(page.context().browser());
+  const now = Math.floor(Date.now() / 1000);
+  const usage = [{id: "codex", name: "Codex", state: "ok", subscriptions: [
+    {id: "a", provider: "codex", label: "Work", name: "Codex", state: "ok", at: now,
+     windows: [{label: "5h", pct: 100, resets: now + 3600}]},
+    {id: "b", provider: "codex", label: "Personal", name: "Codex", state: "ok", at: now,
+     windows: [{label: "5h", pct: 23, resets: now + 7200}]},
+  ]}];
+  await page.evaluate(t => term.workspaces(t), {...TREES, usage});
+  await page.click("#bfoot .um[data-id=codex]");
+  assert.deepEqual(await page.$$eval("#umpop .urow", rows => rows.map(r => [r.dataset.id, r.querySelector(".urh b").textContent])),
+    [["a", "Work"], ["b", "Personal"]]);
+  assert.deepEqual(await page.$$eval("#umpop .urow .upct", rows => rows.map(r => r.textContent)), ["100%", "23%"]);
+  assert.deepEqual(page._errs, []); await page.close();
+});
+
 test("this Mac shows by its hostname; Rename tells the app, and the app's answer renames it", async page => {
   page = await boot(page.context().browser(), null, "?localname=cb-mbp");
   const names = () => page.$$eval("#tree .hchip, #tree .hc .ws .wn", e => e.map(x => x.textContent));
@@ -4323,6 +4340,11 @@ test("term.ws with sessionId opens in the workspace and types the session connec
   const cases = [
     [{harness: "claude", sessionId: sid}, `claude --resume ${sid}\r`],
     [{harness: "claude", sessionId: sid, bin: "/opt/bin/claude"}, `/opt/bin/claude --resume ${sid}\r`],
+    [{harness: "claude", sessionId: sid, bin: "/opt/bin/claude", home: "/h/.claude-two"}, `env CLAUDE_CONFIG_DIR=/h/.claude-two /opt/bin/claude --resume ${sid}\r`],
+    [{harness: "codex", sessionId: sid, home: "/h/café"}, `[ -n "$TMUX" ] && tmux set-environment CODEX_HOME /h/café; env CODEX_HOME=/h/café codex resume ${sid}; [ -n "$TMUX" ] && tmux set-environment -u CODEX_HOME\r`],
+    [{harness: "codex", sessionId: sid, home: "~"}, `[ -n "$TMUX" ] && tmux set-environment CODEX_HOME ''; env CODEX_HOME= codex resume ${sid}; [ -n "$TMUX" ] && tmux set-environment -u CODEX_HOME\r`],
+    [{harness: "claude", sessionId: sid, home: "~"}, `env CLAUDE_CONFIG_DIR= claude --resume ${sid}\r`],
+    [{harness: "codex", sessionId: sid, home: "/h/.codex-two"}, `[ -n "$TMUX" ] && tmux set-environment CODEX_HOME /h/.codex-two; env CODEX_HOME=/h/.codex-two codex resume ${sid}; [ -n "$TMUX" ] && tmux set-environment -u CODEX_HOME\r`],
     [{harness: "codex", sessionId: sid}, `codex resume ${sid}\r`],
     [{harness: "agy", sessionId: sid}, `agy --resume ${sid}\r`],
     [{harness: "opencode", sessionId: "ses_123"}, "opencode -s ses_123\r"],
@@ -4341,8 +4363,15 @@ test("term.ws with sessionId opens in the workspace and types the session connec
   const beforeBad = (await posts(page, "in")).length;
   await page.evaluate(() => term.ws("/w/sidebar", {harness: "claude", sessionId: "id; touch /tmp/pwn"}));
   await page.evaluate(() => term.ws("/w/review", {harness: "claude", sessionId: "aé"}));
+  // a login directory the page can't type: nothing runs, under that login or another
+  await page.evaluate(id => term.ws("/w/sidebar", {harness: "claude", sessionId: id, home: "/h/my dir; id"}), sid);
+  await page.evaluate(() => term.ws("/w/sidebar", {harness: "claude", home: "/h/$(id)"}));
   const typedBad = (await posts(page, "in")).slice(beforeBad).map(m => m.d).join("");
   assert.equal(typedBad, "", "invalid sessionId must not fall through to --continue or type anything: " + typedBad);
+  const opens = (await posts(page, "open")).length;
+  await page.evaluate(() => term.ws("/w/sidebar", {harness: "claude", home: "/h/.claude-two"}));
+  const cont = (await posts(page, "open")).slice(opens);
+  assert.deepEqual(await ins(page, cont[0].id), ['env CLAUDE_CONFIG_DIR=/h/.claude-two claude --continue\r'], "continuing also stays in the session's login");
   // Pre-restore pendingWs path (as App.swift openSessionWindow sends term.ws before term.restore(null))
   const prePage = await page.context().browser().newPage();
   await prePage.addInitScript(() => {

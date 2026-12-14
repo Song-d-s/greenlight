@@ -1251,6 +1251,27 @@ def test_a_login_line_after_long_stderr_noise_still_opens_a_run(outage):
     assert len(noise) > 200 and outage.ask()["provider"] == "local" and decide.auth_state()
 
 
+def test_haiku_cli_holds_back_on_its_own_limit_with_logins_listed(decide_env, monkeypatch, tmp_path):
+    # `claude -p` here runs on no listed login: the limit it recorded holds it back (the free listed login answers
+    # instead), and its success clears no listed login's cap
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    decide_env.configure(provider="haiku")
+    subs = [{"id": "work", "config_dir": str(tmp_path / "a")}, {"id": "home", "config_dir": str(tmp_path / "b")}]
+    monkeypatch.setitem(greenlight.CONFIG["harnesses"], "claude", {"bin": str(decide_env.fake_claude), "subscriptions": subs})
+    ran = decide_env.fake_claude.parent / "ran"
+    decide_env.fake_claude.write_text(f"#!/usr/bin/env python3\nimport os, pathlib\n"
+                                      f"pathlib.Path({str(ran)!r}).write_text(os.environ.get('CLAUDE_CONFIG_DIR', 'inherited'))\n"
+                                      f"print({json.dumps({'type': 'result', 'result': '{\"q0\":{\"p_yes\":0.95}}'})!r})\n")
+    harness.record_limit("claude#work", "You've hit your 5-hour limit")
+    assert decide.bool("scratch", "Did the task finish?")["provider"] == "haiku" and ran.read_text() == "inherited"
+    assert harness.is_capped("claude#work") == "cooldown", "a success on the inherited login clears no listed login"
+    harness.record_limit("claude", "You've hit your 5-hour limit")
+    again = decide.bool("scratch", "Did the task finish again?")
+    assert ran.read_text() == str(tmp_path / "b"), "the inherited login's own limit sends the ask to the free listed login"
+    assert again["provider"] == "haiku" and again["value"] is True and "error" not in again, again
+
+
 @pytest.mark.parametrize(("primary", "backup"), [("claude", "agy"), ("agy", "codex"), ("codex", "claude")])
 def test_tool_free_decisions_and_quota_chain(decide_env, monkeypatch, primary, backup):
     """Exercise argv, stdin, envelopes, workspace cleanup, cooldown and cache through real subprocesses, with the production

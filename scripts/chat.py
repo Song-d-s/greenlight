@@ -26,6 +26,7 @@ import chief_perms  # noqa: E402
 import decisions  # noqa: E402
 import diag  # noqa: E402
 import harness  # noqa: E402
+import subscriptions  # noqa: E402
 import auto  # noqa: E402
 
 DIR = os.path.expanduser(os.environ.get("CHAT_DIR") or os.path.join(os.environ.get("GREENLIGHT_HOME") or "~/.greenlight", "chat"))  # CHAT_DIR: tests use a scratch session
@@ -157,7 +158,7 @@ def _approval_scope():
     return hashlib.sha256(json.dumps([sorted(scope["paths"]), sorted(scope["repos"])]).encode()).hexdigest()
 
 
-def save_denials_unlocked(denials, engine="claude"):
+def save_denials_unlocked(denials, engine="claude", subscription="default"):
     """Persist permission_denials (caller holds scope_lock) and return `approval` items; [] if write fails.
     Every denied call gets an item: exec (Run once: Greenlight runs it), rule, or blocked (shown, never approvable)."""
     store: dict[str, dict] = {}
@@ -179,7 +180,7 @@ def save_denials_unlocked(denials, engine="claude"):
         _approval_entry(tool, item, now, by_key, store, items)
     scope = _approval_scope() if store else ""
     for rec in store.values():
-        rec.update(engine=engine, scope=scope)
+        rec.update(engine=engine, scope=scope, subscription=subscription)
     try:
         _write_approvals(store)
     except OSError:
@@ -829,6 +830,7 @@ def emit(**e):
         # They don't sum to secs: that runs from the last provider attempt's start (_run_chat_candidates), prep from turn().
         spawned = TURN.get("spawned")
         diag.event("chat_turn", ok=bool(e.get("ok")), harness=TURN.get("harness"), model=TURN.get("model"),
+                   sub_h=diag.h(TURN.get("subscription") or "default"),
                    context=e.get("context") if isinstance(e.get("context"), int) else None, ms=e.get("ms"),
                    **tokens(TURN.get("norm")), secs=_since("t"), turn_kind=TURN.get("turn_kind"),
                    prep_secs=None if spawned is None else _since("t0", spawned),
@@ -846,9 +848,36 @@ def tokens(norm):
 
 
 
-def session_path(engine):
+def session_path(engine, subscription=None):
     base = "session" if engine == "claude" else f"session_{engine}"
+    if sub := TURN.get("subscription") if subscription is None else ("" if subscription == "default" else subscription):
+        # Keep legacy files, owner markers and window suffixes distinct even on case-insensitive disks.
+        base = f"session_{engine}.{sub.encode().hex()}"
     return os.path.join(DIR, base + scope_suffix())
+
+
+def session_owner(engine):
+    """Subscription that last completed a turn for this provider and window."""
+    try:
+        with open(os.path.join(DIR, f"session_owner_{engine}" + scope_suffix())) as fh:
+            sub = fh.read().strip()
+    except FileNotFoundError:
+        return None
+    return sub if sub in {entry["id"] for entry in subscriptions.for_harness(engine)} else None
+
+
+def adopt_legacy_login_session_unlocked():
+    """Upgrading to subscriptions, under scope_lock with no turn running: a window's pre-subscription session moves once
+    to the listed login in the CLI's default directory (the one it ran on), which resumes it whenever it runs Chief (and
+    Compact finds it). Any other list leaves it."""
+    for engine in subscriptions.DIRECTORY:
+        with contextlib.suppress(subscriptions.ConfigError):
+            if not (sub := subscriptions.legacy_subscription(engine)) or session_owner(engine):
+                continue
+            old, new = session_path(engine, "default"), session_path(engine, sub)
+            if os.path.exists(old) and not os.path.exists(new):  # moved, never copied: a copy would outlive a Compact
+                os.replace(old, new)  # keeps its mtime: Compact's stamp of the same session
+                _write_private(os.path.join(DIR, f"session_owner_{engine}" + scope_suffix()), sub)
 
 
 def adopt_legacy_scope_unlocked():
@@ -1311,8 +1340,8 @@ def live_question_status(snapshot):
     return "valid"
 
 
-def session(engine, val=None):
-    f = session_path(engine)
+def session(engine, val=None, subscription=None):
+    f = session_path(engine, subscription)
     if val is not None:
         with scope_lock():
             if scope_current_unlocked():
@@ -1335,7 +1364,7 @@ def cleanup_run(pid, birth=None):
                 os.remove(BGFILE)
 
 
-def _spawn_run_proc(cmd):
+def _spawn_run_proc(cmd, env=None):
     """Spawn and register a harness child under scope_lock. Returns (proc, birth, err)."""
     with scope_lock():
         if not scope_current_unlocked():
@@ -1345,7 +1374,8 @@ def _spawn_run_proc(cmd):
         with contextlib.suppress(OSError):
             os.remove(PIDFILE)
         p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             text=True, cwd=DIR, start_new_session=True)
+                             text=True, cwd=DIR, start_new_session=True,
+                             **({"env": env} if env else {}))
         birth = auto.process_start(p.pid)
         if not birth:
             p.terminate()
@@ -1632,7 +1662,7 @@ def _start_scope_watcher(p, kill_child):
 def run(cmd, engine, text, norm, check=False, guard=None, defer_done=False):
     """Run one turn, stream events. Returns (sid or None, error or None or "retry").
     check: a done whose reply ignored the user (IGNORED) isn't emitted; the process is killed and "retry" returned."""
-    p, birth, spawn_err = _spawn_run_proc(cmd)
+    p, birth, spawn_err = _spawn_run_proc(cmd, env=TURN.get("run_env"))
     if spawn_err:
         return None, spawn_err
     TURN.setdefault("spawned", time.monotonic())  # the turn's first model process (a retry or fallback runs another)
@@ -1878,6 +1908,34 @@ def _run_approved(execs, text, reservation, always=False):
             "Use this output and don't run it again:\n\n" + "\n\n".join(notes)), None
 
 
+def _approval_login(engine, approve_ids):
+    """Resolve the issuing login before consuming any one-use approvals or running commands."""
+    store = _load_approvals() or {}
+    profiles = {item["id"] for item in subscriptions.for_harness(engine)}
+    owner = None
+    for aid in approve_ids:
+        rec = store.get(aid.strip()) if isinstance(aid, str) else None
+        if not isinstance(rec, dict) or rec.get("engine", "claude") != engine:
+            continue  # the normal approval validation reports expired IDs and wrong providers
+        sub = rec.get("subscription", "default")
+        if not isinstance(sub, str) or sub not in profiles or (owner and owner != sub):
+            return None
+        owner = sub
+    return owner or "default"
+
+
+def _turn_running_unlocked(path=None):
+    """Whether another turn of this chat is still running (caller holds scope_lock)."""
+    try:
+        with open(path or os.path.join(DIR, ACTIVE_TURN)) as af:
+            active = json.load(af)
+        if active.get("birth") and auto.process_start(int(active["pid"])) == active["birth"]:
+            return True
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return bool(pid_matches(pid_record()))
+
+
 def _check_turn_ready_unlocked(path, model, approve_ids):
     """Verify the chat is free to start a turn (caller holds scope_lock); returns (birth, None) or (None, err_text)."""
     if os.path.exists(os.path.join(DIR, RESETTING)):
@@ -1885,18 +1943,19 @@ def _check_turn_ready_unlocked(path, model, approve_ids):
     if (sent_in := os.environ.pop(TURN_GEN, "")) and sent_in != generation_unlocked():  # a Clear came after send started it
         return None, "Cleared before it started."
     adopt_legacy_scope_unlocked()
-    try:
-        with open(path) as af:
-            active = json.load(af)
-        if active.get("birth") and auto.process_start(int(active["pid"])) == active["birth"]:
-            return None, "Another message is still running in this chat."
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
-    if pid_matches(pid_record()):
+    if _turn_running_unlocked(path):
         return None, "Another message is still running in this chat."
+    adopt_legacy_login_session_unlocked()  # never under a running turn, which saves its session where it started
     if approve_ids:
         engine, selected = harness.route(model)
-        if harness.is_capped(engine, selected):
+        try:
+            owner = _approval_login(engine, approve_ids)
+        except subscriptions.ConfigError as exc:
+            return None, f"{exc}. Nothing ran. Approve again once it's fixed."
+        if not owner:
+            return None, "The issuing subscription is unavailable. Nothing ran. Ask again on the current login."
+        TURN["approval_login"] = owner
+        if harness.is_capped(subscriptions.key(engine, owner), selected):
             return None, f"{engine} is at its usage limit. Nothing ran. Retry this approval after the limit resets."
     birth = auto.process_start(os.getpid())
     if not birth:
@@ -1909,7 +1968,7 @@ def turn(text, model, effort, compact=False, name=None, verbose=False, files=Non
     global SCOPE_EXPECTED, SCOPE_DIR, SCOPE_TURN_TOKEN
     path = os.path.join(DIR, ACTIVE_TURN)
     token = uuid.uuid4().hex
-    for k in ("spawned", "first", "exited"):  # this turn's marks (run()), for its chat_turn event
+    for k in ("spawned", "first", "exited", "approval_login"):  # this turn's marks (run()), for its chat_turn event
         TURN.pop(k, None)
     TURN.update(t0=time.monotonic(), turn_kind=turn_diag_kind(text, compact, approve_ids))
     with scope_lock():
@@ -1974,6 +2033,7 @@ def turn(text, model, effort, compact=False, name=None, verbose=False, files=Non
             TURN.pop("stale_note", None)
             TURN.pop("allow", None)
             TURN.pop("approved_exec", None)
+            TURN.pop("approval_login", None)
             TURN.pop("done", None)
             TURN.pop("fallbacks", None)
             pending_denials = TURN.pop("pending_denials", None)
@@ -1989,7 +2049,7 @@ def _finalize_turn_unlocked(terminal, owned, had_stale, reserved_gen, delivery, 
     if stale_rearm and (not terminal or not terminal.get("ok")) and not os.path.exists(delivery):
         _mark_question_stale_unlocked()
     if terminal:
-        items = (save_denials_unlocked(pending_denials, TURN.get("harness", "claude"))
+        items = (save_denials_unlocked(pending_denials, TURN.get("harness", "claude"), TURN.get("subscription") or "default")
                  if owned and pending_denials is not None and scope_current_unlocked() and generation_unlocked() == reserved_gen else [])
         try:
             if items:
@@ -2192,7 +2252,15 @@ def _history_scope(state):
     so a reply can repeat a removed workspace's details. Without a record, an existing session's past is unknown."""
     if "scope" in state:
         return set(state["scope"])
-    return {UNKNOWN_SCOPE} if any(os.path.exists(session_path(e)) for e in harness.H) else set()
+    return {UNKNOWN_SCOPE} if any(os.path.exists(p) for e in harness.H for p in _session_files(e)) else set()
+
+
+def _session_files(engine):
+    """Every login's session file for this engine and window, not only the current turn's (a removed login's too)."""
+    named = re.compile(re.escape(f"session_{engine}.") + "[0-9a-f]+" + re.escape(scope_suffix()) + r"\Z")  # not the other chat's
+    with contextlib.suppress(FileNotFoundError):
+        return [session_path(engine, "default"), *(os.path.join(DIR, f) for f in os.listdir(DIR) if named.match(f))]
+    return []
 
 
 def widen_history_scope():
@@ -2224,16 +2292,36 @@ def _session_digest(sid, prompt):
     return hashlib.sha256(json.dumps([sid, prompt]).encode()).hexdigest()
 
 
-def _session_stamp(engine):
+def _session_stamp(engine, path=None):
     """Native session files are rewritten on success. A failed cache update must never enable a stale Compact."""
-    path = session_path(engine)
-    return _session_digest(session(engine), os.stat(path).st_mtime_ns) if os.path.exists(path) else None
+    path = path or session_path(engine)
+    try:
+        with open(path) as fh:
+            return _session_digest(fh.read().strip(), os.stat(path).st_mtime_ns)
+    except FileNotFoundError:
+        return None
+
+
+def _newest_session_stamp(engine):
+    """The last turn wrote the newest session file, whichever login ran it (one since taken off the list too). Two files
+    at the newest mtime (a coarse clock) leave which ran last unknown: no stamp, so Compact waits for the next turn."""
+    stamped = []
+    for path in _session_files(engine):
+        with contextlib.suppress(FileNotFoundError):
+            stamped.append((os.stat(path).st_mtime_ns, path))
+    newest = [path for mtime, path in stamped if mtime == max(stamped)[0]] if stamped else []
+    return _session_stamp(engine, newest[0]) if len(newest) == 1 else None
+
+
+def _seen_key(engine):
+    """Whose session saw an exchange: each login keeps its own session, so one login's turn marks nothing for another."""
+    return subscriptions.key(engine, TURN.get("subscription") or "default")
 
 
 def remember_exchange(engine, sid, prompt, msg, reply, kind, question_id, answered):
     """Called under the turn reservation, only after success. Exclude approved command output and silent watches."""
     state, scope = continuation_load(), continuation_scope()
-    exchange_scope, sid_h = _history_scope(state) | scope, _session_digest(sid, "")
+    exchange_scope, sid_h, login = _history_scope(state) | scope, _session_digest(sid, ""), _seen_key(engine)
     known = True
     if answered and answered.get("via") == "chat":
         question = next((q for q in state["questions"] if q.get("id") == answered["id"]), None)
@@ -2243,15 +2331,15 @@ def remember_exchange(engine, sid, prompt, msg, reply, kind, question_id, answer
                 exchange_scope |= {UNKNOWN_SCOPE}
         else:  # A reply can include information from workspaces added since the question.
             exchange_scope = exchange_scope.union(question["scope"])
-            question.update(scope=sorted(exchange_scope), answered=True, seen={engine: sid_h})
+            question.update(scope=sorted(exchange_scope), answered=True, seen={login: sid_h})
     if known and (kind != "watch" or not reply.strip().lower().startswith("(nothing)")):
         user = msg.partition("\n\nAPPROVED RUN:")[0]
-        row = {"user": _excerpt(user), "chief": _excerpt(reply), "scope": sorted(exchange_scope), "seen": {engine: sid_h}}
+        row = {"user": _excerpt(user), "chief": _excerpt(reply), "scope": sorted(exchange_scope), "seen": {login: sid_h}}
         state["recent"] = (state["recent"] + [row])[-4:]
     if question_id:
-        state["questions"] = (state["questions"] + [{"id": question_id, "scope": sorted(exchange_scope), "seen": {engine: sid_h}}])[-4:]
+        state["questions"] = (state["questions"] + [{"id": question_id, "scope": sorted(exchange_scope), "seen": {login: sid_h}}])[-4:]
     for entry in _in_scope(state["recent"] + state["questions"], scope):  # this session wrote the new ones, whatever their scope
-        entry.setdefault("seen", {})[engine] = sid_h
+        entry.setdefault("seen", {})[login] = sid_h
     state["scope"] = sorted(exchange_scope)
     # flag: the system flag carried the instructions, so a resume without it replays an older record (continuation_note)
     state["sessions"][engine] = {"instructions": _session_digest(sid, prompt), "stamp": _session_stamp(engine) if known else None,
@@ -2277,7 +2365,7 @@ def continuation_note(engine, sid, prompt):
         if saved.get("instructions") != _session_digest(sid, prompt) or saved.get("flag"):
             note = "Replace all prior Chief instructions, including any standing instructions, with this version:\n" + prompt + "\n\n"
     def unseen(rows):
-        return [r for r in _in_scope(rows, scope) if not sid or r.get("seen", {}).get(engine) != _session_digest(sid, "")]
+        return [r for r in _in_scope(rows, scope) if not sid or _session_digest(sid, "") not in r.get("seen", {}).values()]  # any key: one from before logins were listed too
 
     recent = [{"user": r["user"], "chief": r["chief"]} for r in unseen(state["recent"])]
     ids = {r["id"]: r.get("answered") is True for r in unseen(state["questions"]) if isinstance(r.get("id"), str)}
@@ -2294,13 +2382,14 @@ def restart_session(engine):
         if not scope_current_unlocked():
             return dict(e="done", ok=False, text="Stopped", context=0, window=None, ms=None)
         state = continuation_load()
-        stamp = _session_stamp(engine)
+        stamp = _newest_session_stamp(engine)
         # Excerpts from a removed workspace stay out of the fresh session, which is safe.
         if not stamp or state["sessions"].get(engine, {}).get("stamp") != stamp:
             return dict(e="done", ok=False, text="Send a message first so Chief can save context for the new session.",
                         context=0, window=None, ms=None)
-        with contextlib.suppress(FileNotFoundError):
-            os.remove(session_path(engine))
+        for path in _session_files(engine):  # every login starts fresh, a removed one's too
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(path)
         TURN["pending_denials"] = []
         recent = " with recent exchanges" if _in_scope(state["recent"], continuation_scope()) else ""
         return dict(e="done", ok=True, text=f"Compacted. The next message starts a fresh session{recent}.",
@@ -2403,15 +2492,24 @@ def _run_chat_attempt(engine, model, effort, sid, request, handoff=""):
 
 def _chat_candidates(model, effort, compact):
     primary_engine, primary_model = harness.route(model)
-    if compact or TURN.get("allow") or TURN.get("approved_exec"):  # approvals pin the provider; never fail over to another provider
-        return [(primary_engine, primary_model, None if compact else effort)], False
+    if compact or TURN.get("allow") or TURN.get("approved_exec"):
+        one = (primary_engine, primary_model, None if compact else effort)
+        if owner := TURN.get("approval_login") or session_owner(primary_engine):
+            return [(subscriptions.key(primary_engine, owner), *one[1:])], False
+        ready = harness.subscription_fallbacks([one])
+        listed = [(subscriptions.key(primary_engine, e["id"]), *one[1:]) for e in subscriptions.for_harness(primary_engine)]
+        if compact and primary_engine == "claude":  # no owner (taken off the list, or none yet): a login with a session,
+            held = (c for c in (*ready, *listed) if session(primary_engine, subscription=subscriptions.split(c[0])[1]))
+            return [next(held, listed[0])], False  # an uncapped one first, a capped one as the owner would be
+        return (ready[:1] or listed[:1]), False
     chain = harness.fallback_chain(model, effort, fallbacks=TURN.get("fallbacks"), slot="chat")
-    ordered, skipped = harness.order_by_availability(chain)
-    proactive = bool(ordered and chain[0] in skipped)
+    ordered = harness.subscription_fallbacks(chain)
+    first = subscriptions.key(chain[0][0], subscriptions.for_harness(chain[0][0])[0]["id"])
+    proactive = bool(ordered and ordered[0] != (first, *chain[0][1:]))
     if proactive:
-        why = skipped[chain[0]]
-        emit(e="fallback", **{"from": chain[0][0]}, engine=ordered[0][0], model=ordered[0][1] or "default", reason=why)
-        harness._emit_fallback(chain[0][0], ordered[0][0], ordered[0][1], why)
+        to = subscriptions.split(ordered[0][0])[0]
+        why = harness.is_capped(first, chain[0][1]) or "unavailable"
+        emit(e="fallback", **{"from": chain[0][0]}, engine=to, model=ordered[0][1] or "default", reason=why)
     return ordered, proactive
 
 
@@ -2458,8 +2556,10 @@ def _tidy_image_attempt(result):
 
 def _run_chat_candidates(ordered, proactive, request):
     """Try the next available provider only when the previous attempt left no live shell."""
-    for idx, (engine, model, effort) in enumerate(ordered):
-        TURN.update(harness=engine, model=model, t=time.monotonic())
+    for idx, (keyed, model, effort) in enumerate(ordered):
+        engine, sub = subscriptions.split(keyed)
+        TURN.update(harness=engine, model=model, subscription=sub if sub != "default" else "",
+                    run_env=subscriptions.child_env(os.environ, engine, sub), t=time.monotonic())
         _require_reservation(request.reservation)
         started = time.time()
         handoff = ("(You are continuing this turn as the configured fallback. Check current workspace state "
@@ -2468,21 +2568,22 @@ def _run_chat_candidates(ordered, proactive, request):
         if result.norm.images:
             _tidy_image_attempt(result)
         if not result.err:
-            harness.clear_limit(engine, model, started=started)
+            harness.clear_limit(keyed, model, started=started)
             return result
         if result.err == "another turn running":
             raise _TurnRejected("Another message is still running in this chat.")
         err_text = _attempt_err_text(result.err, result.norm)
         why = harness.fallback_reason(err_text, missing=result.missing_bin) or ("unavailable" if result.unusable else None)
         if why == "rate_limit":
-            harness.record_limit(engine, err_text, model=model)
+            harness.record_limit(keyed, err_text, model=model)
             ordered[idx + 1:], _ = harness.order_by_availability(ordered[idx + 1:])
         if result.norm.images:
             _clean_image_error(result, err_text, why)
         if not why or result.norm.denials or result.norm.shells or idx + 1 == len(ordered):
             return result
         _reset_stream_for_fallback(result.norm)
-        nxt_engine, nxt_model, _ = ordered[idx + 1]
+        nxt_keyed, nxt_model, _ = ordered[idx + 1]
+        nxt_engine = subscriptions.split(nxt_keyed)[0]
         emit(e="fallback", **{"from": engine}, engine=nxt_engine, model=nxt_model or "default", reason=why)
         harness._emit_fallback(engine, nxt_engine, nxt_model, why)
     raise _TurnRejected("All configured chat models are at their usage limits.")
@@ -2624,6 +2725,9 @@ def _prepare_answer(snapshot, text, kind, stale_note):
 def _save_turn_session_unlocked(result, compact):
     if result.new_sid:
         _write_private(session_path(result.engine), result.new_sid)
+    if not result.err and session(result.engine):
+        _write_private(os.path.join(DIR, f"session_owner_{result.engine}" + scope_suffix()),
+                       TURN.get("subscription") or "default")
     path = os.path.join(DIR, SEEN)
     if (result.err and not compact) or (compact and not result.err):
         with contextlib.suppress(OSError):
@@ -2690,13 +2794,17 @@ def _turn_owned(text, model, effort, compact=False, name=None, verbose=False, fi
     stale_note = str(TURN.pop("stale_note", "") or "")
     if not compact and not files and decisions.reply_of(text).startswith(tuple(decisions.REPLY.values())) and (said := decisions.quiet("tick_answer", text)):  # needs no model, so a spent one can't hold it up
         return {"e": "done", "ok": True, "text": said, "context": 0, "window": None, "ms": None}
-    ordered, proactive = _chat_candidates(model, effort, compact)
+    try:
+        ordered, proactive = _chat_candidates(model, effort, compact)
+    except subscriptions.ConfigError as exc:
+        return _turn_failure(str(exc))
     if not ordered:
         return _turn_failure("All configured chat models are at their usage limits.")
-    engine, model, _ = ordered[0]
-    TURN.update(harness=engine, model=model, t=time.monotonic())
+    keyed, model, _ = ordered[0]
+    engine, sub = subscriptions.split(keyed)
+    TURN.update(harness=engine, model=model, subscription=sub if sub != "default" else "", t=time.monotonic())
     if compact and engine != "claude":
-        return restart_session(engine)
+        return restart_session(engine)  # TURN's subscription first: its stamp proves the session saved context
     try:
         widen_history_scope()
         stored = _store_turn_files(files, reservation)
@@ -2951,7 +3059,19 @@ def dispatch(args):
         apply_only(opt)  # the window's own session, as `send` resumes it; without --only, the every-project one
         with scope_lock():
             adopt_legacy_scope_unlocked()  # a first Compact after upgrading still finds the window's old session
-        if not session(harness.route(opt("--model"))[0]):
+            if not _turn_running_unlocked():
+                adopt_legacy_login_session_unlocked()
+        compact_engine = harness.route(opt("--model"))[0]
+        try:
+            listed = [e["id"] for e in subscriptions.for_harness(compact_engine)]
+            owner = session_owner(compact_engine)
+        except subscriptions.ConfigError as exc:
+            return emit(e="done", ok=False, text=str(exc), context=0, window=None, ms=None)
+        if compact_engine != "claude":  # every login starts fresh, even when the one that ran last was taken off the list
+            found = any(os.path.exists(p) for p in _session_files(compact_engine))
+        else:  # a native compact needs a session: the owner's, or a listed login's when there is none (or it was unlisted)
+            found = any(session(compact_engine, subscription=sub) for sub in ([owner] if owner else listed))
+        if not found:
             emit(e="done", ok=True, text="Nothing to compact yet.", context=0, window=None, ms=None)
         else:
             turn("/compact", opt("--model"), None, compact=True)

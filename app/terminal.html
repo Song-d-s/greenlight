@@ -2528,11 +2528,11 @@ function renameLocal(){
 function connTarget(w, o){  // {live: a session to attach, cmd: else the resume to type, h: harness, busy} or null
   const s = o?.session, mine = SESSION_ID_OK(s?.id) && [...panes.values()].find(p => p.resumes?.id === s.id && Date.now() - p.resumes.at < 60e3);
   const live = [w.resume?.session, ...w.agentSessions || [], mine?.session].find(SESSION_OK) || "";
-  if (!live && !(s && SESSION_ID_OK(s.id) && Object.hasOwn(RESUME_ID, s.harness))) return null;
+  if (!live && !(s && SESSION_ID_OK(s.id) && Object.hasOwn(RESUME_ID, s.harness) && resumeCmd(s.harness, s.id, s.bin, s.home))) return null;
   // h: the harness only where it's known for that session: its resume record's, else what a pane on it shows running now
   // (agentOf: its title or OSC 7501, so an agent swapped in that tab is named as itself). agentSessions carry none: "" is "agent"
   const h = !live ? s.harness : live === w.resume?.session ? w.resume.harness : [...panes.values()].map(p => p.session === live && agentOf(p)).find(Boolean) || "";
-  return {live, id: s?.id, h, cmd: live ? "" : resumeCmd(s.harness, s.id, s.bin),
+  return {live, id: s?.id, h, cmd: live ? "" : resumeCmd(s.harness, s.id, s.bin, s.home),
     busy: !live && !!(["working", "waiting"].includes(w.agent) || o?.outside)};
 }
 function connBtn(ws, w, o){
@@ -3385,10 +3385,21 @@ const RESUME = {claude: "claude --continue", codex: "codex resume --last", openc
 const SESSION_OK = s => typeof s === "string" && /^mc-[\w-]{1,64}$/.test(s);  // App.swift resumeOf, and its open
 const SESSION_ID_OK = s => typeof s === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(s);  // App.swift resumeOf
 const RESUME_ID = {claude: id => `claude --resume ${id}`, codex: id => `codex resume ${id}`, opencode: id => `opencode -s ${id}`, gemini: id => `gemini --resume ${id}`, pi: id => `pi --session ${id}`, agy: id => `agy --resume ${id}`};
+const LOGIN_VAR = {claude: "CLAUDE_CONFIG_DIR", codex: "CODEX_HOME"};  // scripts/subscriptions.py
+const HOME_OK = d => typeof d === "string" && /^(?:~|\/[\p{L}\p{M}\p{Nd}_./@+-]{1,300})$/u.test(d) && !d.includes("..");  // it's typed in a shell; App.swift resumeOf
+// cmd under the login whose directory home is (a session is only in its own login's); no home: as the shell has it; "~": the CLI's own
+// default, which an empty variable means to both (naming ~/.claude opens Claude's first-run setup)
+const withLogin = (harness, home, cmd) => !home ? cmd : HOME_OK(home) && Object.hasOwn(LOGIN_VAR, harness) ? `env ${LOGIN_VAR[harness]}=${home === "~" ? "" : home} ${cmd}` : "";
 const HARNESS_ALIAS = {antigravity: "agy", "claude-code": "claude", "claude code": "claude", "gemini-cli": "gemini"};
 // web:sessions:end
 const BIN_OK = b => typeof b === "string" && DIR_OK(b);
-const resumeCmd = (h, id, bin) => { const c = RESUME_ID[h](id); return BIN_OK(bin) ? c.replace(/^\S+/, bin) : c };  // r.bin replaces the name
+// ...and while Codex runs, the tab's session names that login's directory, so its usage limits and revival are that login's
+// (ade_basement.session_home; Claude records which session it's in by itself)
+const inLogin = (h, home, cmd) => {
+  const c = withLogin(h, home, cmd), env = `[ -n "$TMUX" ] && tmux set-environment`;
+  return c && h === "codex" && home ? `${env} CODEX_HOME ${home === "~" ? "''" : home}; ${c}; ${env} -u CODEX_HOME` : c;
+};
+const resumeCmd = (h, id, bin, home) => { const c = RESUME_ID[h](id); return inLogin(h, home, BIN_OK(bin) ? c.replace(/^\S+/, bin) : c) };  // r.bin replaces the name
 // a tab running that harness, by its title: only codex's ⌬ (tmux's, from what the pane runs now). A Claude tab is already its
 // session (dash.py records each live one), and a quit Claude leaves its ✳ title behind
 const RUNS = {codex: p => (p.title || "")[0] === "⌬"};
@@ -3408,7 +3419,9 @@ function resumeWs(ws, r){
   if (s) return newTab(ws, undefined, false, s), true;
   if (r.sessionId !== undefined && r.sessionId !== "") {
     if (!SESSION_ID_OK(r.sessionId) || !Object.hasOwn(RESUME_ID, r.harness)) return false;
-    newTab(ws, resumeCmd(r.harness, r.sessionId, r.bin));
+    const cmd = resumeCmd(r.harness, r.sessionId, r.bin, r.home);
+    if (!cmd) return false;
+    newTab(ws, cmd);
     return cur.resumed = {h: r.harness, at: Date.now()}, true;
   }
   if (!Object.hasOwn(RESUME, r.harness)) return false;
@@ -3416,7 +3429,9 @@ function resumeWs(ws, r){
   const ag = latestTab(t => t.ws === ws && (t.resumed?.h === r.harness && Date.now() - t.resumed.at < 60e3
     || Object.hasOwn(RUNS, r.harness) && paneOf(t).some(RUNS[r.harness])));
   if (ag) return show(ag), true;
-  newTab(ws, BIN_OK(r.bin) ? RESUME[r.harness].replace(/^\S+/, r.bin) : RESUME[r.harness]);
+  const cmd = inLogin(r.harness, r.home, BIN_OK(r.bin) ? RESUME[r.harness].replace(/^\S+/, r.bin) : RESUME[r.harness]);
+  if (!cmd) return false;
+  newTab(ws, cmd);
   return cur.resumed = {h: r.harness, at: Date.now()}, true;
 }
 // One navigation per window, including the handoff before restore. A retry asks for fresh
@@ -3946,6 +3961,7 @@ function umEl(tag, cls, ...kids){ const e = document.createElement(tag); if (cls
 const umMark = id => ({claude: "claude", codex: "openai", agy: "agy", gemini: "agy"}[id] || "terminal");
 const umTone = pct => { const r = Math.round(pct); return r >= 100 ? "full" : r >= 80 ? "near" : "" };  // amber near the limit, red at it
 function umWins(p){
+  if (Array.isArray(p.subscriptions)) return p.subscriptions.flatMap(umWins);
   const wins = Array.isArray(p.pools) ? p.pools : p.windows;
   return Array.isArray(wins) ? wins.filter(w => w && typeof w === "object") : [];
 }
@@ -3959,9 +3975,9 @@ function umPct(w){
 const umPctText = pct => pct == null ? "—" : `${Math.round(pct)}%`;
 // the headline (meter %, colour, reset): the pools that count the card's own quota, as usage.counts_gemini() splits them. agy's
 // Claude- or GPT-only pools show in the popover but don't fill the Antigravity meter (routing still sends it Gemini work); a
-// retained Gemini limit does. Without pools: the windows.
+// retained Gemini limit does. Recurses into subscriptions so per-subscription pools filtering stays intact.
 const umGemini = w => w.family ? /\bGemini\b/.test(w.family) : !/^(claude|gpt)/i.test(String(w.label || ""));
-const umCard = p => Array.isArray(p.pools) ? umWins(p).filter(umGemini) : umWins(p);
+const umCard = p => Array.isArray(p.subscriptions) ? p.subscriptions.flatMap(umCard) : Array.isArray(p.pools) ? umWins(p).filter(umGemini) : umWins(p);
 function umTight(p){  // the fullest window; of two that read the same %, the one that resets later (it holds you longer)
   const ws = umCard(p); let best = null, bestPct = -1;
   for (const w of ws) {
@@ -3980,7 +3996,9 @@ function umIn(t){  // the time until an epoch, short: 45m, 3h 10m, 2d 4h
 function umAgo(at){ if (!(at > 0)) return ""; const s = Math.max(0, Date.now() / 1000 - at); return s < 90 ? "just now" : s < 5400 ? `${Math.round(s / 60)}m ago` : s < 172800 ? `${Math.round(s / 3600)}h ago` : `${Math.round(s / 86400)}d ago` }
 function umBar(pct){ const b = umEl("span", "ubar"), i = umEl("i"), t = umTone(pct); i.style.width = Math.max(0, Math.min(100, pct)) + "%"; b.append(i); if (t) b.dataset.tone = t; return b }
 function umSays(p){  // a meter's words: its tooltip and accessible label
-  const w = umTight(p), name = p.name + (p.plan ? ` (${p.plan})` : "");
+  if (Array.isArray(p.subscriptions)) return [p.name, ...p.subscriptions.map(s => `${s.label}: ${umSays(s)}`)].join("\n");
+  const w = umTight(p), name = (p.name || p.label || p.id || "") + (p.plan ? ` (${p.plan})` : "");
+  if (p.state === "out") return `${name}: signed out`;
   if (p.state === "na" || (p.state !== "failed" && !w)) return `${name}: usage n/a` + (p.note ? `\n${p.note}` : "");
   if (p.state === "failed" && !w) return `${name}: refresh failed` + (p.note ? `\n${p.note}` : "");
   const lines = [name, ...umWins(p).map(x => { const pct = umPct(x), left = umIn(x.resets), label = [umScope(x), x.label].filter(Boolean).join(" ");
@@ -3996,7 +4014,8 @@ function umMeter(p){
   Object.assign(b, {type: "button", title: says}); b.dataset.id = p.id; b.dataset.state = p.state;
   b.setAttribute("aria-label", says.replace(/\n/g, ". ")); b.setAttribute("aria-haspopup", "dialog"); b.setAttribute("aria-expanded", String(!!UM.pop && UM.at === p.id));
   b.append(dsIcon(umMark(p.id), 12, {cls: "umk"}));
-  if (p.state === "failed" && !w) b.append(umEl("span", "uw", "Refresh failed"));
+  if (p.state === "out") b.append(umEl("span", "uw", "Signed out"));
+  else if (p.state === "failed" && !w) b.append(umEl("span", "uw", "Refresh failed"));
   else if (!w || p.state === "na") b.append(umEl("span", "uw", "n/a"));
   else {
     const pct = umPct(w), left = umIn(w.resets);
@@ -4007,7 +4026,7 @@ function umMeter(p){
   return b;
 }
 function umMeters(list){  // the footer's meters, or null when no agent reports
-  UM.list = Array.isArray(list) ? list.filter(p => p && p.id && ["ok", "failed", "na"].includes(p.state)) : [];
+  UM.list = Array.isArray(list) ? list.filter(p => p && p.id && ["ok", "failed", "na", "out"].includes(p.state)) : [];
   if (!UM.list.length) { umClose(); return null }
   if (UM.pop) umFill(UM.pop);  // the countdowns move on; closes if this provider disappeared
   const s = umEl("span", "ums"); s.setAttribute("role", "group"); s.setAttribute("aria-label", "Plan usage");
@@ -4015,6 +4034,7 @@ function umMeters(list){  // the footer's meters, or null when no agent reports
 }
 function umNote(p, w){
   const ago = umAgo(p.at);
+  if (p.state === "out") return umEl("div", "unote", dsIcon("info", 12), "Signed out; sign in with the CLI for this subscription");
   if (p.state === "na") return umEl("div", "unote", dsIcon("info", 12), `n/a: ${p.note || "this agent reports no plan usage"}`);
   if (p.state === "failed") return umEl("div", "unote bad", dsIcon("alert", 12), `Refresh failed: ${p.note || "no answer"}` + (w && ago ? `. From ${ago}.` : ""));
   if (!w) return umEl("div", "unote", dsIcon("info", 12), "No limit windows reported");
@@ -4026,7 +4046,7 @@ function umRow(p){
   const w = umTight(p), r = umEl("div", "urow"); r.dataset.id = p.id; r.dataset.state = p.state;
   if (p.state !== "failed" && umStale(p)) r.classList.add("stale");
   const wLeft = w && p.state !== "na" ? umIn(w.resets) : "";
-  r.append(umEl("div", "urh", dsIcon(umMark(p.id), 16, {cls: "umk"}), umEl("b", "", p.name), p.plan ? umEl("span", "uplan", p.plan) : null, umEl("span", "sp"),
+  r.append(umEl("div", "urh", dsIcon(umMark(p.provider || p.id), 16, {cls: "umk"}), umEl("b", "", p.label || p.name), p.plan ? umEl("span", "uplan", p.plan) : null, umEl("span", "sp"),
     wLeft ? umEl("span", "urr", `Resets in ${wLeft}`) : null));
   let scope = "";
   if (p.state !== "na") for (const x of umWins(p)) {
@@ -4036,7 +4056,7 @@ function umRow(p){
     scope = next;
     r.append(umEl("div", "uwin", umEl("span", "ul", x.label), umBar(pct ?? 0), umEl("span", "upct", umPctText(pct)), umEl("span", "ur", pct == null ? umMissing(x) : left ? `in ${left}` : "")));
   }
-  if (umWins(p).some(x => x.family) || ["agy", "claude", "pi", "gemini"].includes(p.id) && umWins(p).some(x => /^(opus|sonnet|fable|haiku|claude|gpt|gemini|flash|pro|lite)$/i.test(x.label)))
+  if (umWins(p).some(x => x.family) || ["agy", "claude", "pi", "gemini"].includes(p.provider || p.id) && umWins(p).some(x => /^(opus|sonnet|fable|haiku|claude|gpt|gemini|flash|pro|lite)$/i.test(x.label)))
     r.append(umEl("div", "unote", "When a family pool is full, routing skips its models until reset."));
   const n = umNote(p, w); if (n) r.append(n);
   return r;
@@ -4045,7 +4065,7 @@ function umFill(pop){
   const p = UM.list.find(x => x.id === UM.at);
   if (!p) return umClose();
   pop.setAttribute("aria-label", `${p.name} plan usage`);
-  pop.replaceChildren(umEl("div", "urows", umRow(p)),
+  pop.replaceChildren(umEl("div", "urows", ...(Array.isArray(p.subscriptions) ? p.subscriptions.map(umRow) : [umRow(p)])),
     umEl("div", "ufoot", "Refreshes every minute" + (UM.hint ? `; ${UM.hint}` : ".")));
 }
 const umFind = id => [...document.querySelectorAll(".um")].find(x => x.dataset.id === id);

@@ -175,6 +175,42 @@ def test_providers_happy_near_and_failures(provider_home, monkeypatch):
     e = usage.fetch("claude")
     assert e["state"] == "failed" and "expired" in e["note"] and not calls
 
+def test_two_credential_directories_are_read_independently(provider_home, monkeypatch):
+    """Configured logins read their own token files; a missing Claude file cannot read the default Keychain login."""
+    import greenlight
+
+    # Use each temporary directory name as a synthetic marker. No request leaves the test.
+    roots = {name: [provider_home / f"{name}-{sub}" for sub in ("a", "b")] for name in ("claude", "codex")}
+    for name, locations in roots.items():
+        for sub, root in zip(("a", "b"), locations, strict=True):
+            root.mkdir()
+            if name == "claude":
+                (root / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
+                    "accessToken": root.name, "expiresAt": int((time.time() + 3600) * 1000)}}))
+            else:
+                (root / "auth.json").write_text(json.dumps({"tokens": {
+                    "access_token": root.name, "account_id": f"fixture-account-{sub}"}}))
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {
+        "claude": {"subscriptions": [{"id": sub, "config_dir": str(root)} for sub, root in zip(("a", "b"), roots["claude"], strict=True)]},
+        "codex": {"subscriptions": [{"id": sub, "home": str(root)} for sub, root in zip(("a", "b"), roots["codex"], strict=True)]},
+    })
+    tokens = []
+
+    def get(url, headers, body=None):
+        tokens.append(headers.get("Authorization"))
+        return CLAUDE_REC if url == usage.CLAUDE_URL else CODEX_REC
+
+    monkeypatch.setattr(usage, "_get", get)
+    for name in ("claude", "codex"):
+        for sub in ("a", "b"):
+            assert usage.fetch(f"{name}#{sub}")["state"] == "ok"
+    assert tokens == [f"Bearer {root.name}" for root in (*roots["claude"], *roots["codex"])]
+    (roots["claude"][1] / ".credentials.json").unlink()
+    asked = []
+    monkeypatch.setattr(usage, "_keychain", lambda service=usage.CLAUDE_ITEM: asked.append(service))
+    assert usage.fetch("claude#b")["state"] == "out"
+    assert asked == [usage.claude_service(roots["claude"][1])] and asked != [usage.CLAUDE_ITEM], "never the default login's Keychain item"
+
 
 def _agy_token(home, expiry="2099-01-01T00:00:00.123456789-05:00"):
     d = home / ".gemini" / "antigravity-cli"
@@ -695,6 +731,44 @@ def test_current_cache_self_healing_and_save_errors(monkeypatch):
     assert usage.due("corrupt", 200, 150) and usage.due({"next": None}, 200, 150)
 
 
+def test_current_groups_configured_subscriptions_from_cache(monkeypatch):
+    import greenlight
+
+    monkeypatch.setenv("GREENLIGHT_USAGE", "")
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"claude": {"subscriptions": [
+        {"id": "a", "label": "Work", "config_dir": "/tmp/claude-a"},
+        {"id": "b", "label": "Personal", "config_dir": "/tmp/claude-b"},
+    ]}})
+    now = int(time.time())
+    (usage.STATE / "usage.json").write_text(json.dumps({"p": {
+        "claude#a": {"id": "claude#a", "name": "Claude", "state": "ok", "at": now,
+                     "windows": [{"label": "5h", "pct": 100, "resets": now + 3600}]},
+        "claude#b": {"id": "claude#b", "name": "Claude", "state": "out"},
+    }}))
+    cards = usage.current(["claude"], refresh_ok=False)
+    assert len(cards) == 1 and cards[0]["id"] == "claude"
+    assert [(s["id"], s["label"], s["state"]) for s in cards[0]["subscriptions"]] == [
+        ("a", "Work", "ok"), ("b", "Personal", "out")]
+    assert cards[0]["subscriptions"][0]["windows"][0]["resets"] == now + 3600
+
+
+def test_subscription_credential_paths_are_stable_across_callers(monkeypatch, tmp_path):
+    import greenlight
+    import subscriptions
+
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"claude": {"subscriptions": [
+        {"id": "a", "config_dir": "relative/claude"},
+    ]}})
+    with pytest.raises(ValueError, match="absolute or"):
+        subscriptions.for_harness("claude")
+    monkeypatch.setitem(greenlight.CONFIG["harnesses"]["claude"], "subscriptions", [
+        {"id": "a", "config_dir": str(tmp_path / "claude-a")},
+    ])
+    before = subscriptions.environment("claude", "a")
+    monkeypatch.chdir(tmp_path)
+    assert subscriptions.environment("claude", "a") == before
+
+
 def test_dashboard_and_terminal_usage_blocks_stay_identical():
     """dashboard.html and terminal.html share inline CSS and JS for usage meters; guard against drift."""
     dash = (ROOT / "app" / "dashboard.html").read_text()
@@ -721,3 +795,29 @@ def test_usage_includes_active_accounts_outside_fallback_order(gl_home, monkeypa
     assert usage.current(refresh_ok=False) == result
     assert result[1]["pools"] == [{"label": "5h", "pct": 0, "family": "Claude + GPT"},
                                   {"label": "Week", "pct": 100, "family": "Gemini", "retained": True}]
+
+
+def test_usage_default_order_combines_subscriptions_and_active_sources(gl_home, monkeypatch):
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+    monkeypatch.setattr(usage, "STATE", gl_home)
+    monkeypatch.setitem(usage.CONFIG, "agents", ["claude"])
+    monkeypatch.setitem(usage.harness.CONFIG, "harnesses", {
+        "claude": {"subscriptions": [
+            {"id": "work", "label": "Work", "config_dir": str(gl_home / "claude-work")},
+            {"id": "personal", "label": "Personal", "config_dir": str(gl_home / "claude-personal")},
+        ]},
+    })
+    entries = {
+        "claude#work": {"id": "claude#work", "name": "Claude", "state": "ok", "windows": [{"label": "Opus", "pct": 50}]},
+        "agy": {"id": "agy", "name": "Antigravity", "state": "ok", "windows": [],
+                "other": [{"label": "Week", "pct": 100, "scope": "Gemini", "retained": True}]},
+    }
+    monkeypatch.setattr(usage.harness, "installed", lambda h: h != "claude")
+    assert usage.refresh(entries, ["claude#personal"], force=True) is True
+    assert entries["claude#personal"]["name"] == "Claude" and entries["claude#personal"]["state"] == "out"
+    usage._save({"p": entries})
+    result = usage.current(refresh_ok=False)
+    assert [p["id"] for p in result] == ["claude", "agy"]
+    assert [(s["id"], s["name"], s["state"]) for s in result[0]["subscriptions"]] == [
+        ("work", "Claude", "ok"), ("personal", "Claude", "out")]
+    assert result[1]["pools"] == [{"label": "Week", "pct": 100, "family": "Gemini", "retained": True}]

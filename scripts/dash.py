@@ -137,6 +137,7 @@ import greenlight  # noqa: E402
 import host_metrics  # noqa: E402
 import last_agent  # noqa: E402
 import harness  # noqa: E402
+import subscriptions  # noqa: E402
 import hook_relay  # noqa: E402
 import lifestage  # noqa: E402
 import placement  # noqa: E402
@@ -1296,7 +1297,21 @@ def add_resume(pucks, agents, *, frame=None):
             p["outside"] = True
         else:
             p.pop("outside", None)
+    add_resume_login(pucks)
     return ok
+
+
+def add_resume_login(pucks):
+    """"Continue the last session here" has to run under the login that session is in: its directory, or "~"
+    for the CLI's own default.
+    Asks only for an agent that's gone and whose harness has several logins, so the trees poll of other installs reads nothing."""
+    gone = [p for p in pucks if (r := p.get("resume")) and not r.get("session") and r["harness"] in subscriptions.DIRECTORY
+            and len(subscriptions.directories(r["harness"])) > 1]
+    asks = [{"path": p["path"], "agent": {"type": p["resume"]["harness"]}} for p in gone]
+    add_sessions(asks, [(a["path"], None) for a in asks])
+    for p, a in zip(gone, asks):
+        if home := a["agent"].get("session_home"):
+            p["resume"]["home"] = home
 
 
 
@@ -1377,7 +1392,8 @@ def tree_session(path):
         add_sessions([{"path": path, "agent": ag}], [(path, None)])
     except Exception:  # noqa: BLE001 - an unreadable session store hides Connect, never the card's facts
         return {}
-    return {"session": {"id": ag["session_id"], "harness": ag.get("session_harness") or "", "bin": ag.get("session_bin") or ""}} if ag.get("session_id") else {}
+    return {"session": {"id": ag["session_id"], "harness": ag.get("session_harness") or "", "bin": ag.get("session_bin") or "",
+                        **({"home": ag["session_home"]} if ag.get("session_home") else {})}} if ag.get("session_id") else {}
 
 
 def outside_agent(path):
@@ -1596,7 +1612,12 @@ def local_twin(w, twins):
 
 
 def _launch_available(launch, agent, pick=None, fallback_order=None, defer_agent=None, verifier=None, local=True):
-    """Start a workspace agent on a configured model with quota left."""
+    """Start a workspace agent on a configured model with quota left: (engine, result), engine None on failure."""
+    return _launch_with_login(launch, agent, pick, fallback_order, defer_agent, verifier, local)[:2]
+
+
+def _launch_with_login(launch, agent, pick=None, fallback_order=None, defer_agent=None, verifier=None, local=True):
+    """_launch_available, and the login it started on: (engine, result, subscription)."""
     chain = workspace_chain(pick or (harness.canonical(agent), None, None))
     if fallback_order:
         ranks = {name: i for i, name in enumerate(fallback_order)}
@@ -1606,26 +1627,28 @@ def _launch_available(launch, agent, pick=None, fallback_order=None, defer_agent
     if verifier is not None:
         chain = fullsend.verifier_candidates(verifier, chain)
         if not chain:
-            return None, {"error": "Choose a verifier model different from the Full send model."}
-    ready, skips = harness.eligible(chain, record=True, local=local)
+            return None, {"error": "Choose a verifier model different from the Full send model."}, None
+    ready, skips = harness.subscription_eligible(chain, record=True, local=local)
     error = "No eligible workspace models: " + ", ".join(skips)
-    for i, (engine, model, effort) in enumerate(ready):
+    for i, (keyed, model, effort) in enumerate(ready):
+        engine, sub = subscriptions.split(keyed)
         try:
-            result = launch(engine, model, effort, retry=i > 0)
+            result = launch(engine, model, effort, retry=i > 0, **({"subscription": sub} if sub != "default" else {}))
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:
             error = str(e)[:300]
             failure = str(e).removeprefix("orca agent launch: ")
             why = harness.fallback_reason(failure, missing=isinstance(e, FileNotFoundError))
             if why == "rate_limit":
-                harness.record_limit(engine, failure, model=model)
+                harness.record_limit(keyed, failure, model=model)
                 ready[i + 1:], _ = harness.order_by_availability(ready[i + 1:])
             if not why or i + 1 == len(ready):
                 break
-            next_engine, next_model, _ = ready[i + 1]
+            next_keyed, next_model, _ = ready[i + 1]
+            next_engine = subscriptions.split(next_keyed)[0]
             harness.emit_fallback(engine, next_engine, next_model, why)
         else:
-            return engine, result
-    return None, {"error": error}
+            return engine, result, sub
+    return None, {"error": error}, None
 
 
 def _tree_new_launch(call, w, new, wid, goal, gate):
@@ -1635,9 +1658,10 @@ def _tree_new_launch(call, w, new, wid, goal, gate):
               + f"\n\nIf you implement code, run its tests with `python3 {Path(lifestage.__file__).resolve()} selftest -- <the test command>` "
                 "in this worktree before opening a draft PR, so the self-test is on record.") if goal else ""
     if greenlight.is_local(w):
-        def launch(engine, model, effort, **_):
+        def launch(engine, model, effort, **kw):
             return importlib.import_module("ade_basement").launch(
-                new, engine, prompt, **{k: v for k, v in (("model", model), ("effort", effort)) if v},
+                new, engine, prompt, **{k: v for k, v in (("model", model), ("effort", effort),
+                                                          ("subscription", kw.get("subscription"))) if v},
             )
         return _launch_available(launch, agent)[1]
     if not wid:
@@ -1646,9 +1670,10 @@ def _tree_new_launch(call, w, new, wid, goal, gate):
         wid = found.get("worktreeId") or found.get("id")
     if not wid:
         return {"warn": "The workspace was made, but its ID couldn't be found; no agent started"}
-    def launch_remote(engine, model, effort, **_):
+    def launch_remote(engine, model, effort, **kw):
         return call("agent", "launch", "--agent", engine, "--worktree", f"id:{wid}",
-                    *(["--prompt", prompt] if goal else []), *launch_flags((engine, model, effort)))
+                    *(["--prompt", prompt] if goal else []), *launch_flags((engine, model, effort)),
+                    *(["--subscription", kw["subscription"]] if kw.get("subscription") else []))
     return _launch_available(launch_remote, agent, local=False)[1]
 
 
@@ -2441,7 +2466,7 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
                                                              {*harness.H, *greenlight.CONFIG["agents"]}))
     agent = (pick or (None,))[0] or scan_pick or rest[0]  # the prompt's own pick first
     # ponytail: always a new agent tab; reusing the idle one needs greenlight's empty-input-box check first
-    def launch(engine, model, effort, *, retry):
+    def launch(engine, model, effort, *, retry, subscription=None):
         if generation and fullsend.generation(row) != generation:
             raise RuntimeError("Full send assignment changed before launch")
         if retry:
@@ -2451,18 +2476,19 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
                     or (active or {}).get("state") in ("working", "waiting")):
                 raise RuntimeError("The workspace changed before the fallback could start")
         return greenlight.orca("agent", "launch", "--agent", engine, "--worktree", f"id:{w['worktreeId']}",
-                               "--prompt", prompt + push_rule, *launch_flags((engine, model, effort)))
-    a, result = _launch_available(launch, agent, pick, fallback_order=rest if kind == "verify" else None,
-                                  defer_agent=builder, verifier=row if kind == "verify" else None, local=greenlight.is_local(w))
+                               "--prompt", prompt + push_rule, *launch_flags((engine, model, effort)),
+                               *(["--subscription", subscription] if subscription else []))
+    a, result, sub = _launch_with_login(launch, agent, pick, fallback_order=rest if kind == "verify" else None,
+                                        defer_agent=builder, verifier=row if kind == "verify" else None, local=greenlight.is_local(w))
     if a is None:
         return result
     if step := _attempt_step(row, kind, saved):
         mr_row = row.get("mr") or {}
         ws_state.record_attempt(card_key, step=step, sig=verify_sig(row, kind, step), agent=a,
-                                source=source, kind=kind, sha=mr_row.get("sha") or "", mr_iid=mr_row.get("iid"))
+                                source=source, kind=kind, sha=mr_row.get("sha") or "", mr_iid=mr_row.get("iid"), subscription=sub)
     elif kind in ws_state.BUILD_KINDS and (row.get("next") or {}).get("step") == "verified":  # a saved fix beside Verify: no
-        ws_state.record_activity(card_key, ws_state.started_line(kind, a, source), kind="attempt", step="verified",  # attempt at
-                                 sha=(row.get("mr") or {}).get("sha") or "", agent=a, role="build")             # it, but a build
+        ws_state.record_activity(card_key, ws_state.started_line(kind, a, source, sub), kind="attempt", step="verified",  # attempt at
+                                 sha=(row.get("mr") or {}).get("sha") or "", agent=a, role="build", subscription=sub)  # it, but a build
     _clear_suggest_cache(name)
     mr = f"{row['mr'].get('ref') or '!' + str(row['mr']['iid'])} " if row.get("mr") else ""
     hf = greenlight.history_file(name)
@@ -3645,13 +3671,13 @@ def _entry_dict(stem, n, role, text, kind, ts):
 def transcript_files(path):
     """Every agent session that ran in `path`, newest first: Claude Code transcripts, Codex rollouts, and agy transcripts."""
     fs = []
-    for f in (ade_common.claude_projects() / re.sub(r"[^A-Za-z0-9]", "-", path)).glob("*.jsonl"):
+    for f in ade_common.claude_transcripts(path):
         with contextlib.suppress(OSError):
             fs.append((f.stat().st_mtime, f, "claude"))
     cutoff = time.time() - 30 * 86400
-    codex_root = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
+    codex_days = [d for root in subscriptions.transcripts("codex") for d in _codex_day_dirs(root, cutoff, prune=False)]
     want_path = path.rstrip("/") or "/"
-    for day_dir in _codex_day_dirs(codex_root, cutoff, prune=False):  # by file mtime, below: a resumed rollout's day dir is old
+    for day_dir in codex_days:  # by file mtime, below: a resumed rollout's day dir is old
         try:
             ents = list(os.scandir(day_dir))
         except OSError:

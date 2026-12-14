@@ -1,6 +1,8 @@
 """Tests for scripts/harness.py argv builders, routing, and chat.Norm mappers across all harnesses."""
 import json
 import shlex
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -542,6 +544,54 @@ def test_proactive_usage_cap_cooldown_and_ordering(harness_env, gl_home, monkeyp
     assert skipped == {chain[0]: "usage_cap"}
 
 
+def test_adopt_legacy_cooldown_and_clear(harness_env, gl_home, monkeypatch):
+    monkeypatch.setenv("HOME", str(gl_home))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    end = harness.record_limit("claude", "Usage limit reached. Resets in 2h")
+    harness_env["claude"] = {"subscriptions": [
+        {"id": "work", "config_dir": "~/.claude"},
+        {"id": "personal", "config_dir": "~/.claude-b"},
+    ]}
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(gl_home / ".claude-b"))
+    harness.clear_limit("claude#personal")
+    assert harness_limits.recorded_until("claude#work") == int(end)
+    assert harness.subscription_fallbacks([("claude", None, None)]) == [("claude#personal", None, None)]
+    harness.clear_limit("claude#work")
+    assert harness.is_capped("claude#work") is None
+    assert harness_limits.recorded_until("claude") is None
+
+
+def test_clear_explicit_default_cli(harness_env):
+    harness.record_limit("claude")
+    result = subprocess.check_output([sys.executable, harness.__file__, "limits", "--clear", "claude:default"])
+    status = json.loads(result)
+    assert status["cleared"] and not status["capped"] and status["subscription"] == "default"
+    assert harness_limits.recorded_until("claude") is None
+
+
+def test_subscription_limits_do_not_cap_sibling(harness_env, gl_home, monkeypatch):
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+    harness_env["claude"] = {"subscriptions": [
+        {"id": "a", "config_dir": str(gl_home / "claude-a")},
+        {"id": "b", "config_dir": str(gl_home / "claude-b")},
+    ]}
+    now = 2_000_000_000.0
+    (gl_home / "usage.json").write_text(json.dumps({"p": {
+        "claude#a": {"at": now - 5, "windows": [{"label": "5h", "pct": 100, "resets": now + 3600}]},
+        "claude#b": {"at": now - 5, "windows": [{"label": "5h", "pct": 20, "resets": now + 3600}]},
+    }}))
+    assert harness.is_capped("claude#a", now=now) == "usage_cap"
+    assert harness.is_capped("claude#b", now=now) is None
+    assert harness.is_capped("claude", now=now) is None
+    assert harness.split_capped([("claude", None)], now=now) == ([("claude", None)], [])
+    harness.record_limit("claude#b", "5-hour limit reached", now=now)
+    assert harness.is_capped("claude", now=now) == "cooldown"
+    assert harness.split_capped([("claude", None)], now=now)[0] == []
+    harness.clear_limit("claude#b")
+    assert harness.is_capped("claude", now=now) is None
+    assert harness.is_capped("claude#a", now=now) == "usage_cap"
+
+
 def test_ask_recognizes_model_specific_zero_exit_errors_and_keeps_other_models(synthetic_controls, gl_home, harness_env, monkeypatch):
     monkeypatch.setattr(harness, "installed", lambda _: True)
     primary = "agy:gemini-4-neon-high"
@@ -702,6 +752,30 @@ def test_ask_reactive_multi_provider_and_proactive_fallback(harness_env, gl_home
     monkeypatch.setattr(harness.subprocess, "run", syntax_fail)
     assert harness.ask("hi", model="claude-opus-5-5", fallbacks=["gpt-6.2-sol"]) == ""
     assert seen == ["claude"]
+
+
+def test_headless_ask_retries_same_provider_with_second_subscription(synthetic_controls, harness_env, gl_home, monkeypatch):
+    harness_env["codex"] = {"subscriptions": [
+        {"id": "a", "home": str(gl_home / "codex-a")},
+        {"id": "b", "home": str(gl_home / "codex-b")},
+    ]}
+    monkeypatch.setattr(harness, "installed", lambda name: name == "codex")
+    seen = []
+
+    def run(cmd, **kw):
+        home = kw["env"]["CODEX_HOME"]
+        assert kw["env"]["TMPDIR"] == kw["cwd"]
+        assert not any(k.startswith("GIT_") for k in kw["env"])
+        assert "--synthetic-no-tools" in cmd
+        seen.append(home)
+        return harness.subprocess.CompletedProcess(cmd, 1, stdout="", stderr="You've hit your usage limit") if home.endswith("codex-a") else \
+            harness.subprocess.CompletedProcess(cmd, 0, stdout=_codex_events("second subscription answered\n"), stderr="")
+
+    monkeypatch.setattr(harness.subprocess, "run", run)
+    assert harness.ask("help", model="codex", fallbacks=[]) == "second subscription answered\n"
+    assert seen == [str(gl_home / "codex-a"), str(gl_home / "codex-b")]
+    assert harness.is_capped("codex#a") == "cooldown"
+    assert harness.is_capped("codex#b") is None
 
 
 def test_chat_and_decide_and_dash_fallback(signed_in_agents, harness_env, gl_home, monkeypatch):
@@ -1305,3 +1379,52 @@ def test_eligible_on_another_host_skips_local_checks_but_keeps_quota(gl_home, mo
     assert harness.eligible(chain, local=False) == (chain, [])
     monkeypatch.setattr(harness, "is_capped", lambda h, m, now=None: "cooldown" if h == "claude" else None)
     assert harness.eligible(chain, local=False) == ([("codex", "gpt-test", None)], ["claude:opus (cooldown)"])
+
+
+def test_subscription_eligible_checks_each_login_in_its_own_directory(harness_env, gl_home, monkeypatch):
+    harness_env["codex"] = {"subscriptions": [
+        {"id": "a", "home": str(gl_home / "codex-a")},
+        {"id": "b", "home": str(gl_home / "codex-b")},
+    ]}
+    harness_env["claude"] = {"subscriptions": [{"id": "work", "config_dir": str(gl_home / "claude-work")}]}
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    monkeypatch.setattr(harness, "installed", lambda name: name in ("codex", "claude"))
+    (gl_home / "codex-b").mkdir()
+    (gl_home / "codex-b" / "auth.json").write_text(json.dumps({"tokens": {"access_token": "synthetic"}}))
+    probes = []
+
+    def run(cmd, **kw):
+        home = (kw.get("env") or {}).get("CLAUDE_CONFIG_DIR" if cmd[0] == "claude" else "CODEX_HOME")
+        probes.append((cmd[0], home))
+        ok = home == str((gl_home / "claude-work").resolve())
+        return harness.subprocess.CompletedProcess(cmd, 0 if ok else 1, json.dumps({"loggedIn": ok}) if cmd[0] == "claude" else "", "")
+
+    monkeypatch.setattr(harness.subprocess, "run", run)
+    events = []
+    monkeypatch.setattr(harness, "_emit_fallback", lambda *args: events.append(args))
+    ready, skips = harness.subscription_eligible([("codex", "gpt-test", None), ("claude", None, None)], record=True)
+    # codex#a has no token and its own login probe fails; codex#b's own auth.json answers without a probe
+    assert ready == [("codex#b", "gpt-test", None), ("claude#work", None, None)]
+    assert skips == ["codex#a:gpt-test (auth)"]
+    assert probes == [("codex", str((gl_home / "codex-a").resolve())), ("claude", str((gl_home / "claude-work").resolve()))]
+    assert events == [("codex", "codex", "gpt-test", "auth")]
+    assert harness.unavailable("codex", "missing-id") == "missing"
+    assert harness.subscription_eligible([("codex", "gpt-test", None)], local=False)[0] == [
+        ("codex#a", "gpt-test", None), ("codex#b", "gpt-test", None)]
+
+
+def test_sign_in_check_of_a_login_at_the_default_codex_directory_ignores_an_inherited_codex_home(harness_env, gl_home, monkeypatch):
+    home = gl_home / "home"
+    (home / ".codex").mkdir(parents=True)
+    (home / ".codex" / "auth.json").write_text(json.dumps({"tokens": {"access_token": "synthetic"}}))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("CODEX_HOME", str(gl_home / "elsewhere"))  # signed out there
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    harness_env["codex"] = {"subscriptions": [{"id": "own", "home": "~/.codex"}]}
+    monkeypatch.setattr(harness, "installed", lambda name: name == "codex")
+    probes = []
+    monkeypatch.setattr(harness.subprocess, "run", lambda cmd, **kw: probes.append(cmd) or harness.subprocess.CompletedProcess(cmd, 1, "", ""))
+    assert harness.unavailable("codex", "own") is None and not probes  # ~/.codex's own auth.json, no probe
+    assert harness.unavailable("codex") == "auth"  # the inherited login still answers for the implicit one

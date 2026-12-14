@@ -4777,6 +4777,48 @@ test("usage meters: one per agent at the footer's right end, in config order: no
   assert.equal(await page.$eval("#foot .um[data-id=codex] svg", s => s.dataset.icon), "openai");
 });
 
+test("a provider meter opens separate subscription windows and shows a signed-out sibling", async page => {
+  const usage = [{id: "claude", name: "Claude", state: "ok", subscriptions: [
+    {id: "a", provider: "claude", label: "Work", name: "Claude", state: "ok", at: NOW_S(),
+     windows: [{label: "5h", pct: 100, resets: NOW_S() + 3600}]},
+    {id: "b", provider: "claude", label: "Personal", name: "Claude", state: "out"},
+  ]}];
+  await page.evaluate(u => mc.update({ts: Date.now() / 1000, scanned: 1, pucks: [], usage: u}), usage);
+  assert.equal(await page.$$eval("#foot .um", rows => rows.length), 1);
+  await page.click("#foot .um[data-id=claude]");
+  assert.deepEqual(await page.$$eval("#umpop .urow", rows => rows.map(r => [r.dataset.id, r.querySelector(".urh b").textContent])),
+    [["a", "Work"], ["b", "Personal"]]);
+  assert.equal(await page.textContent("#umpop .urow[data-id=a] .upct"), "100%");
+  assert.match(await page.textContent("#umpop .urow[data-id=b] .unote"), /Signed out/);
+  await page.keyboard.press("Escape");
+  assert.equal(await page.$("#umpop"), null);
+});
+
+test("subscription meters show family-pool routing notes, filter pools per subscription, and never render undefined in tooltips", async page => {
+  const resets = NOW_S() + 3600;
+  const usage = [
+    {id: "claude", name: "Claude", state: "ok", subscriptions: [
+      {id: "work", provider: "claude", label: "Work", name: "Claude", state: "ok", at: NOW_S(),
+       windows: [{label: "Opus", pct: 100, resets}]},
+      {id: "personal", provider: "claude", label: "Personal", state: "out"},
+    ]},
+    {id: "agy", name: "Antigravity", state: "ok", subscriptions: [
+      {id: "one", provider: "agy", label: "One", name: "Antigravity", state: "ok", at: NOW_S(),
+       pools: [{label: "Flash", pct: 15, resets}, {label: "5h", family: "Claude + GPT", pct: 100, resets}]},
+    ]},
+  ];
+  await page.evaluate(u => mc.update({ts: Date.now() / 1000, scanned: 1, pucks: [], usage: u}), usage);
+  const byId = Object.fromEntries((await meters(page)).map(m => [m.id, m]));
+  assert.doesNotMatch(byId.claude.title, /\bundefined\b/);
+  assert.match(byId.agy.text, /^15%/); assert.equal(byId.agy.tone, "", "Claude + GPT pool stays out of grouped headline");
+  await page.click("#foot .um[data-id=claude]");
+  assert.match(await page.textContent("#umpop .urow[data-id=work]"), /When a family pool is full, routing skips its models until reset\./);
+  await page.keyboard.press("Escape");
+  await page.click("#foot .um[data-id=agy]");
+  assert.deepEqual(await page.locator("#umpop .uwin .upct").allTextContents(), ["15%", "100%"]);
+  await page.keyboard.press("Escape");
+});
+
 test("usage meters sit at the footer's right edge, on the board and on a workspace page, and the last one's popover stays on screen (issue 393)", async page => {
   await page.evaluate(s => mc.update(s), {...SNAP, ts: Date.now() / 1000, usage: USAGE()});
   const edge = () => page.$eval("#foot", f => { const um = f.querySelector(".ums").getBoundingClientRect(), fr = f.getBoundingClientRect(),
@@ -5626,6 +5668,18 @@ test("Agents view: copy session ID and launch new terminal window connected to t
     cmd: "connectSession", path: "/w/delta", resume: {harness: "claude", sessionId: sidCl, bin: "/opt/bin/claude"},
   });
   await page.keyboard.press("Escape");
+  // a session of a second login resumes under that login; a directory that can't be typed offers no Connect
+  const zeta = home => ({...delta, name: "zeta", path: "/w/zeta", agent: {...delta.agent, session_home: home}});
+  await page.evaluate(s => { window.mc.update(s); openPage("zeta") }, {...SNAP, pucks: [...pucks, delta, epsilon, zeta("/h/.claude-two")]});
+  assert.match(await page.locator("#wp-conn-zeta").getAttribute("title"), new RegExp(`env CLAUDE_CONFIG_DIR=/h/.claude-two /opt/bin/claude --resume ${sidCl}`));
+  await page.click("#wp-conn-zeta");
+  posts = await page.evaluate(() => window.__posts);
+  assert.deepEqual(posts.filter(m => m.cmd === "connectSession").pop(), {
+    cmd: "connectSession", path: "/w/zeta", resume: {harness: "claude", sessionId: sidCl, bin: "/opt/bin/claude", home: "/h/.claude-two"},
+  });
+  await page.evaluate(s => window.mc.update(s), {...SNAP, pucks: [...pucks, delta, epsilon, zeta("/h/my dir")]});
+  assert.equal(await page.locator("#wp-conn-zeta").count(), 0);
+  await page.evaluate(() => closePage());
   // Epsilon (idle codex): its page's Connect posts the codex resume payload
   await page.evaluate(() => openPage("epsilon"));
   await page.click("#wp-conn-epsilon");
