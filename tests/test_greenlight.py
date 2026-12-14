@@ -648,7 +648,16 @@ e_unr = ev(gh_pr(labels={"nodes": []}))
 assert (e_unr["step"], e_unr["owner"], e_unr["lifecycle"]) == ("reviewed", "agent", "greenlight.md")
 e_unv = ev(gh_pr(labels={"nodes": [{"name": "reviewed"}]}))
 assert (e_unv["step"], e_unv["owner"], e_unv["lifecycle"]) == ("verified", "agent", "greenlight.md")
+# verified comes after every step that can push a commit: the reviews don't wait on CI, a conflict and a running CI come first
+pending, dirty, open_th = roll("PENDING", run_("unit", "IN_PROGRESS")), {"mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY"}, {"nodes": [th("alice", "alice")]}
+assert ev(gh_pr(labels={"nodes": []}, commits=pending))["step"] == "reviewed"
+assert ev(gh_pr(labels={"nodes": []}, **dirty))["step"] == "reviewed"
+assert ev(gh_pr(commits=pending, **dirty))["step"] == "no_conflicts"
+assert ev(gh_pr(commits=pending, reviewThreads=open_th))["step"] == "ci_green"
+assert ev(gh_pr(reviewThreads=open_th))["step"] == "threads"  # unverified, so threads precede verified
+assert ev(gh_pr(isDraft=True))["step"] == "verified"  # and verified precedes ready
 greenlight.verify_record("octo/greenlight", 23, "pass", sha="abc", summary="verified end to end", **GRADED)
+assert ev(gh_pr(isDraft=True, reviewThreads=open_th))["step"] == "threads"  # threads still precede ready after a verify pass
 assert ev(gh_pr(isDraft=True, labels={"nodes": []}))["step"] == "reviewed"  # a verify pass never skips the reviews
 e = ev(gh_pr(isDraft=True))
 assert (e["step"], e["owner"], e["cmd"]) == ("ready", "greenlight", ["gh", "pr", "ready", "23", "-R", "octo/greenlight"])
