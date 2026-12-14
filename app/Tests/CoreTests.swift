@@ -3130,17 +3130,23 @@ func runDesktopAnswerTests(check: (String, Bool) -> Void) {
         app.greenlight.localLimitUntil = [:]
         try install("codex", "echo 'warning: config file ignored'; echo 'Not logged in \u{00B7} Please run /login' >&2")
         check("desktop helpers move on from a plain sign-in line at exit 0", reply([codex, agy]) == "Antigravity" && !app.greenlight.isLocallyCapped("codex"))
-        // a dev copy's run on the host's CLI, through the real shell template (under noclobber, as a login profile may set):
+        // a dev copy's run on the host's CLI, through the real shell template (under errexit + noclobber, as a login profile may set):
         // its stderr comes back apart from the reply
         let fakeShell = dir.appendingPathComponent("loginsh")
-        try "#!/bin/sh\nset -C\neval \"$2\"\n".write(to: fakeShell, atomically: true, encoding: .utf8)
+        try "#!/bin/sh\nset -eC\neval \"$2\"\n".write(to: fakeShell, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeShell.path)
+        let hostTmp = dir.appendingPathComponent("host-tmp")
+        try FileManager.default.createDirectory(at: hostTmp, withIntermediateDirectories: false)
+        // macOS /usr/bin/mktemp ignores TMPDIR without a template, so route the test's mktemp calls into hostTmp
+        let fakeMktemp = dir.appendingPathComponent("mktemp")
+        try "#!/bin/sh\nexec /usr/bin/mktemp \"$@\" \"$TMPDIR/gl.XXXXXX\"\n".write(to: fakeMktemp, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeMktemp.path)
         let savedSsh = sshOverride
         defer { sshOverride = savedSsh }
         sshOverride = { remote, _, stdin, onLine, onExit in
             let p = Process(), inPipe = Pipe(), outPipe = Pipe()
             p.executableURL = URL(fileURLWithPath: "/bin/sh"); p.arguments = ["-c", remote]
-            p.environment = ["SHELL": fakeShell.path, "PATH": dir.path + ":/usr/bin:/bin", "HOME": NSHomeDirectory()]
+            p.environment = ["SHELL": fakeShell.path, "PATH": dir.path + ":/usr/bin:/bin", "HOME": NSHomeDirectory(), "TMPDIR": hostTmp.path]
             p.standardInput = inPipe; p.standardOutput = outPipe; p.standardError = FileHandle.nullDevice
             guard (try? p.run()) != nil else { onExit(-1); return p }
             inPipe.fileHandleForWriting.write(Data(stdin.utf8)); try? inPipe.fileHandleForWriting.close()
@@ -3163,6 +3169,36 @@ func runDesktopAnswerTests(check: (String, Bool) -> Void) {
         check("a dev copy's host CLI run keeps stderr out of the reply and hands it to the sign-in check",
               ok.code == 0 && statusReply(toollessReply("codex", ok.out)) == "Codex" && ok.err.contains("Reading prompt")
               && hostSignedOut.code == 1 && hostSignedOut.out.isEmpty && isAuthErrorText(toollessFailureText("codex", out: hostSignedOut.out, err: hostSignedOut.err)))
+        let hostQuotaFail = try hostRun("echo 'HTTP 429 Too Many Requests' >&2; exit 1")
+        check("a dev copy's host CLI run surfaces a failed quota line even under errexit",
+              hostQuotaFail.code == 1 && hostQuotaFail.out.isEmpty && isLimitErrorText(toollessFailureText("codex", out: hostQuotaFail.out, err: hostQuotaFail.err)))
+        let hostQuotaErr0 = try hostRun("echo 'HTTP 429 Too Many Requests' >&2")
+        check("a dev copy's host CLI run surfaces an exit-0 quota line on stderr",
+              hostQuotaErr0.code == 0 && hostQuotaErr0.out.isEmpty && isLimitErrorText(toollessFailureText("codex", out: hostQuotaErr0.out, err: hostQuotaErr0.err)))
+        let hostQuotaOut0 = try hostRun("echo 'Reading prompt from stdin...' >&2; echo 'HTTP 429 Too Many Requests'")
+        check("a dev copy's host CLI run surfaces an exit-0 quota line on stdout",
+              hostQuotaOut0.code == 0 && toollessReply("codex", hostQuotaOut0.out).isEmpty && !toollessExitTookTool("codex", hostQuotaOut0.out)
+              && isLimitErrorText(toollessFailureText("codex", out: hostQuotaOut0.out, err: hostQuotaOut0.err)))
+        let sawTmp = try hostRun(#"test -n "$(ls -A "$TMPDIR")" && "# + codexSays(#""{\"line\":\"Tmp\"}""#))
+        var abortCode: Int32 = -1
+        askHostCLI("kill -TERM $$", stdin: "", on: "devbox") { code, _, _ in abortCode = code }
+        let hostTmpClean = (try? FileManager.default.contentsOfDirectory(atPath: hostTmp.path))?.isEmpty == true
+        check("a dev copy's host CLI run cleans its temp files on normal exit and on a SIGTERM to its shell",
+              sawTmp.code == 0 && statusReply(toollessReply("codex", sawTmp.out)) == "Tmp" && abortCode == 143 && hostTmpClean)
+        // a mark line that never got written (printf failed on a still-open stdout): its stderr stays out of the reply
+        try "#!/bin/sh\nset -eC\nprintf() { return 1; }\neval \"$2\"\n".write(to: fakeShell, atomically: true, encoding: .utf8)
+        let noMark = try hostRun("echo 'Reading prompt from stdin...' >&2; " + codexSays(#""{\"line\":\"NoMark\"}""#))
+        check("a dev copy's host CLI run drops stderr when its mark line fails",
+              noMark.code == 0 && statusReply(toollessReply("codex", noMark.out)) == "NoMark" && !noMark.out.contains("Reading prompt") && noMark.err.isEmpty)
+        // also exercise zsh -f (macOS default login shell) under errexit + noclobber and SIGTERM cleanup
+        try "#!/bin/zsh -f\nset -eC\neval \"$2\"\n".write(to: fakeShell, atomically: true, encoding: .utf8)
+        let zshQuota = try hostRun("echo 'HTTP 429 Too Many Requests' >&2; exit 1")
+        var zshAbort: Int32 = -1
+        askHostCLI("kill -TERM $$", stdin: "", on: "devbox") { code, _, _ in zshAbort = code }
+        let zshTmpClean = (try? FileManager.default.contentsOfDirectory(atPath: hostTmp.path))?.isEmpty == true
+        check("a dev copy's host CLI run works under zsh errexit + noclobber and cleans temp files on SIGTERM",
+              zshQuota.code == 1 && zshQuota.out.isEmpty && isLimitErrorText(toollessFailureText("codex", out: zshQuota.out, err: zshQuota.err))
+              && zshAbort == 143 && zshTmpClean)
         try install("codex", codexSays(#""{\"line\":\"Codex\"}""#))
         try install("codex", codexSays(#""palette""#))
         try install("agy", #"echo '{"event":"result","result":{"status":"ERROR","error":"Individual quota reached"}}'"#)
