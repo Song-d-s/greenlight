@@ -30,9 +30,38 @@ struct Staged: Equatable {
         return (order.filter { !$0.isEmpty }.joined(separator: "\n\n"), gist, more.isEmpty ? nil : more, options)
     }
 }
+private let taskFenceRe = try! NSRegularExpression(pattern: #"^[ \t]*(`{3,}|~{3,})"#)
+private let closedMarkerRe = try! NSRegularExpression(pattern: #"\[[a-z]+:(?:[^\[\]\n]|\[[^\[\]\n]*+\])*+\]"#, options: [.caseInsensitive])
+private let taskMarkerRe = try! NSRegularExpression(pattern: #"\[task:(?:[^\[\]\n]|\[[^\[\]\n]*+(?:\]|$))*+(?:\]|$)"#, options: [.caseInsensitive])
+
+/// Strips hidden `[task: …]` ledger markers on marker-only lines (closed or still streaming) outside fenced code blocks,
+/// matching Python's `tasks.parse_markers` grammar so inline prose is never silently mangled.
+func stripTaskMarkers(_ s: String) -> String {
+    guard s.range(of: "[task:", options: .caseInsensitive) != nil else { return s }
+    let lines = s.components(separatedBy: "\n")
+    var out = [String](), fence: (ch: Character, len: Int)? = nil
+    for line in lines {
+        let ns = line as NSString, full = NSRange(location: 0, length: ns.length)
+        if let m = taskFenceRe.firstMatch(in: line, range: full), let r = Range(m.range(at: 1), in: line) {
+            let tok = line[r], ch = tok.first!
+            if fence == nil { fence = (ch, tok.count) }
+            else if fence!.ch == ch, tok.count >= fence!.len, line[r.upperBound...].allSatisfy(\.isWhitespace) { fence = nil }
+            out.append(line); continue
+        }
+        if fence != nil || line.range(of: "[task:", options: .caseInsensitive) == nil { out.append(line); continue }
+        let noClosed = closedMarkerRe.stringByReplacingMatches(in: line, range: full, withTemplate: "")
+        let noOpen = taskMarkerRe.stringByReplacingMatches(in: noClosed, range: NSRange(location: 0, length: (noClosed as NSString).length), withTemplate: "")
+        if !noOpen.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { out.append(line); continue }
+        let cleaned = taskMarkerRe.stringByReplacingMatches(in: line, range: full, withTemplate: "")
+        if cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
+        out.append(cleaned.trimmingCharacters(in: .whitespaces))
+    }
+    return out.joined(separator: "\n")
+}
+
 /// Every reply splits, voice mode or not: a session that ends voice mode may keep writing the marker, and only the line goes.
 func staged(_ s: String) -> Staged {
-    var text = s, stage: String?, end = false, hexes: [String]?
+    var text = stripTaskMarkers(s), stage: String?, end = false, hexes: [String]?
     if let r = text.range(of: #"\[hexe?s?:([^\]\n]*)(\]|$)"#, options: [.regularExpression, .caseInsensitive]) {  // Chief's own pick; unclosed while it streams
         let inner = text[r].dropFirst().drop { $0 != ":" }.dropFirst().replacingOccurrences(of: "]", with: "")
         hexes = inner.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty && $0.lowercased() != "none" }
