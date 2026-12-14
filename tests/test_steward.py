@@ -13,6 +13,7 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import asks  # noqa: E402
 import audit  # noqa: E402
 import autonomy  # noqa: E402
 import dash  # noqa: E402
@@ -416,6 +417,115 @@ def test_repair_uses_builder_only_and_honors_both_answers(pending_repair):
         assert "paused" in tick()[0]
     assert len(audits) == 4 and len(decisions.load()) == 2
     assert ws_state.load(row["card"])["steward_reviewed_sha"] == "previous"
+
+
+REWORDED = [{"id": "tell", "label": "Document every change's reason", "does": "An agent explains each change.", "say": "Add a Scope section."},
+            {"id": "leave", "label": "Leave it", "does": "Nothing happens."}]
+
+
+def _settle_reworded(row, tick, answer, *, picked, **extra):
+    assert "dispatched" in tick()[0]
+    assert "fail-closed" in tick()[0]
+    assert "awaits" in tick()[0]
+    with decisions.book() as recs:
+        recs[-1].update(acts=REWORDED, shown=[a["label"] for a in REWORDED],
+                        worktree_id=row["id"], sha=row["mr"]["sha"], goal=row["goal"], step=row["next"]["step"])
+        decisions.settle(recs[-1], answer, "inbox")
+        recs[-1].update(extra)
+        assert recs[-1]["choice"] is None and recs[-1]["picked"] == picked
+
+
+@pytest.mark.parametrize("after_again", [False, True])
+def test_reworded_hold_acting_pick_waits_for_run_then_releases(pending_repair, monkeypatch, after_again):
+    """Issue 629: picking a reworded agent action (choice None) waits until asks.run_answers runs it, waits while that
+    agent works, then re-audits fresh (both at did='done' and after _ask_again marks did='over')."""
+    row, prompts, audits, tick = pending_repair
+    _settle_reworded(row, tick, REWORDED[0]["label"], picked=0)
+    seen = len(audits)
+    assert "chosen action" in tick()[0] and len(audits) == seen
+    assert orchestrate.parked(row, ws_state.load(row["card"]), decisions.load()) is True
+
+    told = []
+    monkeypatch.setattr(dash, "run", lambda name, prompt, **kw: told.append((name, prompt, kw)) or {"ok": True})
+    monkeypatch.setattr(dash, "poke_streams", lambda: None)
+    assert asks.run_answers([row]) == [f"{row['name']}: {REWORDED[0]['label']}"]
+    assert len(told) == 1 and row["next"]["owner"] == "working"
+    assert "resume" in tick()[0] and len(audits) == seen  # same tick waits while the chosen agent works
+
+    row["next"]["owner"] = "agent"
+    if after_again:
+        with decisions.book() as recs:
+            recs[-1]["did_at"] -= asks.AGAIN_SECS + 1
+        asks.run_answers([row])
+        assert decisions.load()[-1]["did"] == "over"
+    assert "dispatched" in tick()[0] and len(audits) == seen + 1
+    assert len(prompts) == 2 and "rereview_hold" not in ws_state.load(row["card"])
+
+
+@pytest.mark.parametrize(("answer", "picked"), [(REWORDED[1]["label"], 1), ("hold off for now", None)])
+def test_reworded_hold_leave_and_typed_answers_still_pause(pending_repair, answer, picked):
+    """Leave it and typed answers on a reworded hold question still pause diff re-review."""
+    row, _, audits, tick = pending_repair
+    _settle_reworded(row, tick, answer, picked=picked)
+    seen = len(audits)
+    assert "paused" in tick()[0] and len(audits) == seen
+
+
+@pytest.mark.parametrize("did", ["stale", "late", "failed", "undone"])
+def test_reworded_hold_unexecuted_pick_stays_held(pending_repair, did):
+    """An acting pick that wasn't carried out (stale/late/failed/undone) neither releases nor claims a user pause."""
+    row, _, audits, tick = pending_repair
+    _settle_reworded(row, tick, REWORDED[0]["label"], picked=0, did=did)
+    seen = len(audits)
+    assert "awaits" in tick()[0] and len(audits) == seen
+
+
+@pytest.mark.parametrize("passed", [False, True])
+def test_reworded_hold_acting_pick_releases_if_workspace_leaves_fullsend_with_steward(pending_repair, monkeypatch, passed):
+    """If steward was on before Full send (prev_steward=True) and Full send is turned off before asks.run_answers runs,
+    the pending acting pick cannot wait forever for asks.run_answers — it releases so re-review runs fresh. The re-review
+    claims that answer, so turning Full send back on never runs it a second time (whether the re-review passed or failed)."""
+    row, prompts, audits, tick = pending_repair
+    dash.fullsend_op("off", row["card"])
+    ws_state.set_steward(row["card"], True)
+    dash.fullsend_op("on", row["card"])
+    card = ws_state.load(row["card"])
+    card.update(steward_pending_rereview_sha=row["mr"]["sha"], steward_reviewed_sha="previous")
+    ws_state.save(card)
+    _settle_reworded(row, tick, REWORDED[0]["label"], picked=0)
+    dash.fullsend_op("off", row["card"])
+    assert ws_state.load(row["card"])["steward"] is True
+    if passed:
+        monkeypatch.setattr(audit, "merge_audit", lambda *a, **kw: audits.append(kw["sha"]) or {"ok": True, "failed": []})
+    seen, picked = len(audits), decisions.load()[-1]
+    assert ("ok" if passed else "dispatched") in tick()[0] and len(audits) == seen + 1
+    assert len(prompts) == (1 if passed else 2) and "rereview_hold" not in ws_state.load(row["card"])
+    assert next(d for d in decisions.load() if d["id"] == picked["id"])["did"] == "over"
+    dash.fullsend_op("on", row["card"])
+    told = []
+    monkeypatch.setattr(dash, "run", lambda name, prompt, **kw: told.append(prompt) or {"ok": True})
+    asks.run_answers([row])
+    assert not told
+
+
+def test_rereview_fail_closed_and_stale_say_back_never_auto_answer(pending_repair, monkeypatch):
+    """Fail-closed holds and fresh stale say-backs both pass never_auto=True so Full send cannot auto-settle into a deadlock."""
+    row, _, _, tick = pending_repair
+    composed = {"text": "q\nOptions: Document | Leave it", "raw": "q", "options": ["retry on next tick", "leave it"],
+                "shown": [a["label"] for a in REWORDED], "acts": REWORDED, "auto": 0}
+    monkeypatch.setattr(asks, "compose", lambda *a, **kw: dict(composed))
+    assert "dispatched" in tick()[0]
+    assert "fail-closed" in tick()[0]
+    rec = decisions.load()[-1]
+    assert decisions.is_open(rec) and rec.get("answer_via") is None and rec["acts"] == REWORDED
+
+    with decisions.book() as recs:
+        recs[-1].update(worktree_id=row["id"], sha=row["mr"]["sha"], goal=row["goal"], step=row["next"]["step"])
+        decisions.settle(recs[-1], REWORDED[0]["label"], "inbox")
+    row["goal"] = "Updated goal on same sha"
+    assert asks.run_answers([row]) == []
+    reasked = decisions.load()[-1]
+    assert reasked["id"] != rec["id"] and decisions.is_open(reasked) and reasked.get("answer_via") is None
 
 
 def test_repair_respects_pause_and_revocation_during_audit(pending_repair, monkeypatch):
