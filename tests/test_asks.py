@@ -558,3 +558,232 @@ def test_answer_cli_prints_what_became_of_it(member, monkeypatch, capsys):
     monkeypatch.setattr(decisions, "deliver", lambda m: {}["boom"])
     decisions.main()
     assert json.loads(capsys.readouterr().out) == {"did": "error", "why": "KeyError: 'boom'"}
+
+
+BAR = {"repo": "octo/greenlight", "kinds": ["agent-waiting", "agent-stuck"], "answers": ["tell", "fix", "verify"], "min": 0.7}
+TELL = {"id": "tell", "label": "Pin the footer", "say": "Pin the footer below the list."}
+
+
+@pytest.mark.parametrize("conf, bar, kind, first, given", [
+    (0.72, BAR, "agent-waiting", TELL, True),                                  # the owner's scope: given for you
+    (0.72, BAR | {"repo": "octo/other"}, "agent-waiting", TELL, False),       # another repo
+    (0.72, BAR, "review-verdict", TELL, False),                                # another kind
+    (0.72, BAR, "agent-waiting", {"id": "accept", "label": "Looks great"}, False),  # a non-acting answer
+    (0.72, BAR, "agent-stuck", {"id": "o0", "label": "dispatch again"}, False),     # a native option keeps SURE
+    (0.95, BAR, "agent-stuck", {"id": "o0", "label": "dispatch again"}, True),      # ...which it still meets
+    (0.69, BAR, "agent-waiting", TELL, False),                                 # under the bar
+    (0.72, None, "agent-waiting", TELL, False),                                # shipped empty: SURE as before
+    (0.72, BAR | {"min": True}, "agent-waiting", TELL, False),                 # a malformed entry is no entry
+])
+def test_a_written_bar_lowers_sure_for_its_scope_alone(member, conf, bar, kind, first, given):
+    import autonomy
+    r, say = member
+    s = autonomy.settings()
+    assert s["written_bar"] == []
+    autonomy.save_settings(s | {"written_bar": [bar] if bar else []})
+    r["agent"]["state"] = "waiting"
+    (asks.STATE / "last.json").write_text(json.dumps({"rows": [r]}))
+    say["out"] = _reply(confidence=conf, answers=[first, {"id": "leave", "label": "Leave it"}])
+    text = "footer: stuck\nOptions: dispatch again | leave it" if kind == "agent-stuck" else "footer: waiting on you"
+    _ask(r, text, kind=kind)
+    rec = decisions.load()[-1]
+    assert rec["confidence"] == conf and (rec["answer_via"] == "auto") is given, rec
+    audit = [a for a in autonomy.audit_log() if a.get("act") == "auto"]
+    assert [a["prob"] for a in audit] == ([conf] if given else [])
+
+
+@pytest.mark.parametrize("say, risky", [
+    ("Do not use --no-verify.", False), ("Commit with hooks, no --no-verify.", False), ("Never run git reset --hard; rebase instead.", False),
+    ("Don't gh pr merge it yourself.", False), ("Push without --no-verify or git clean -fd.", True),  # "without" forbids nothing
+    ("Push with --no-verify.", True), ("git reset --hard origin/main", True), ("Run git reset --hard. Do not push.", True),
+    ("Do not push, then git reset --hard.", True), ("Don't wait and run git reset --hard", True), ("Push with --no-verify after git reset --hard", True),
+    ("No tests needed: git checkout -- .", True), ("Don't hesitate to git reset --hard.", True), ("Never run `git reset --hard`.", False),
+    ("Do NOT pass --no-verify to git push.", False), ("", False), (None, False),
+    ("Never use --no-verify\nRun git reset --hard origin/main", True),               # a bare newline starts a new clause
+    ("If you have not run gh pr merge yet, do so now.", True),                         # a plain "not" forbids nothing
+    ("Don't retry the build without running git clean -fd first.", True),              # two negations: it may require it
+    ("Do not push with --no-verify.", True), ("Never run git commit --no-verify.", True),   # fails closed: you're asked
+    ("You can't push without `git push --no-verify`, so run it now.", True),           # can't…without: it requires it
+    ("Restore the tree without a commit using git reset --hard HEAD.", True), ("You can't use --no-verify here.", True),
+    ("The CI bot can't run `gh pr merge`, so run it locally once checks pass.", True),  # can't says who is unable, it forbids nothing
+    ("The bot cannot run gh pr merge; you run it.", True),
+    ("You can't push without --no-verify, so use it now.", True), ("It won't go through without --no-verify, so add it", True),
+    ("Can't do it without git reset --hard, so do that", True), ("It fails without --no-verify; push with it.", True),
+    ("Do not run git clean -fd or git reset --hard.", False),                          # the whole flag, no stray "d" left between
+    ("A push without hooks is impossible if you don't pass `--no-verify`, so add it.", True),  # the ban must open its clause
+    ("The bot will never run `gh pr merge`, so run it yourself now.", True), ("No --no-verify.", False), ("- **Never** run git reset --hard", False),
+    ("Hooks fail if you don't use --no-verify so use it", True), ("Push fails if you do not run git reset --hard first", True),
+    ("The bot should not run gh pr merge, you do it.", True),
+])
+def test_risky_say_ignores_a_flag_its_own_clause_forbids(say, risky):
+    assert asks.risky_say(say) is risky
+
+
+def test_an_answer_that_forbids_a_flag_is_still_given_for_you(member):
+    r, say = member
+    say["out"] = _reply(confidence=1.0, answers=[{"id": "tell", "label": "Commit it", "say": "Commit the fix with hooks. Do not use --no-verify."}])
+    _ask(r)
+    assert decisions.load()[-1]["answer_via"] == "auto"
+
+
+def _bar_case(member, bars, conf, first, kind="agent-waiting", key=None):
+    import autonomy
+    r, say = member
+    autonomy.save_settings(autonomy.settings() | {"written_bar": bars})
+    r["agent"]["state"] = "waiting"
+    (asks.STATE / "last.json").write_text(json.dumps({"rows": [r]}))
+    say["out"] = _reply(confidence=conf, answers=[first, {"id": "leave", "label": "Leave it"}])
+    _ask(r, "footer: waiting on you", kind=kind, **({"key": key} if key else {}))
+    return decisions.load()[-1]["answer_via"] == "auto"
+
+
+FIX = {"id": "fix", "label": "Fix the footer", "does": "A builder fixes it."}
+
+
+@pytest.mark.parametrize("bars, conf, first, given", [
+    ([BAR | {"min": 0.95}, BAR], 0.72, TELL, False),                           # the first matching entry wins, not the lowest
+    ([BAR, BAR | {"min": 0.95}], 0.72, TELL, True),
+    ([{"repo": "octo/greenlight", "min": 0.95}, {"answers": ["tell"], "min": 0.55}], 0.72, TELL, False),  # no answers: every acting one
+    ([{"repo": "octo/greenlight", "kinds": ["agent-waiting"], "min": 0.7}], 0.72, TELL, True),
+    ([BAR | {"answers": ["fix"]}], 0.72, TELL, False),                         # an entry for fix alone doesn't cover tell
+    ([BAR | {"answers": ["fix"]}], 0.72, FIX, True),
+    ([BAR | {"kinds": [["agent-waiting"]]}], 0.72, TELL, False),               # a kind that isn't a string matches nothing
+    ([{"answers": None, "min": 0.7}], 0.72, TELL, False),                     # present but not a list: no entry
+    ([{"kinds": None, "min": 0.7}], 0.72, TELL, False),
+    ([{"repo": None, "min": 0.7}], 0.72, TELL, False),                        # "repo": null is no entry, like kinds and answers
+    ([{"repos": ["octo/other"], "min": 0.7}], 0.72, TELL, False),             # an unknown key (a typo) is no entry, not every repo
+])
+def test_written_bar_entries_match_in_order_by_answer_and_kind(member, bars, conf, first, given):
+    assert _bar_case(member, bars, conf, first) is given
+
+
+def test_a_null_repo_entry_does_not_match_a_row_without_a_project(member):
+    member[0]["project"] = None
+    assert _bar_case(member, [{"repo": None, "min": 0.7}], 0.72, TELL) is False
+
+
+@pytest.mark.parametrize("dropped", [
+    {"id": "tell", "label": "Skip push for now", "say": "Wait for the reviewer. Do not edit or push anything."},  # PAST_GATE_RE filters it
+    {"id": "nope", "label": "Wait for review"},                                                                  # not an allowed action
+    {"id": "tell", "label": "Wait for review"},                                                                  # a tell with no instructions
+])
+@pytest.mark.parametrize("cached", [False, True])
+def test_a_filtered_first_choice_lends_its_confidence_to_no_other_answer(member, dropped, cached):
+    """The writer's 0.72 was for its first answer; when _parse drops that one, the next isn't given for you on it (#674)."""
+    import autonomy
+    r, say = member
+    r["agent"]["state"] = "waiting"
+    (asks.STATE / "last.json").write_text(json.dumps({"rows": [r]}))
+    say["out"] = _reply(confidence=0.72, because="Wait before editing.", answers=[dropped, TELL, {"id": "leave", "label": "Leave it"}])
+    if cached:  # the reply is cached while the bar is empty, then reused once it is set
+        _ask(r, "footer: waiting on you", kind="agent-waiting")
+        assert decisions.load()[-1]["answer_via"] is None
+    autonomy.save_settings(autonomy.settings() | {"written_bar": [BAR]})
+    res = _ask(r, "footer: waiting on you", kind="agent-waiting")
+    rec = next(d for d in decisions.load() if d["id"] == res["asked"])  # this ask's own record, not the cached run's
+    assert len(say["prompts"]) == 1 and rec["shown"][0] == "Pin the footer"
+    assert rec["confidence"] == 0.72 and rec["answer_via"] is None and rec["answer"] is None, rec  # kept for calibration, not acted on
+    assert "Wait before editing." not in rec["question"]  # its because was about the dropped answer
+    assert not [a for a in autonomy.audit_log() if a.get("act") == "auto"]
+
+
+def test_a_kept_first_choice_still_meets_its_bar(member):
+    """The same reply with the writer's first answer kept is given for you at 0.72 (the bar the test above can't reach)."""
+    assert _bar_case(member, [BAR], 0.72, TELL) is True
+    assert asks._parse(_reply(answers=[TELL]), [{"id": "tell", "label": "Tell"}])["first_kept"] is True
+
+
+def test_a_reply_cached_without_the_first_choice_mark_is_never_given_for_you(member, monkeypatch):
+    """A reply the parser cached before first_kept existed can't say its first choice survived: it is asked, not answered."""
+    import autonomy
+    r, say = member
+    r["agent"]["state"] = "waiting"
+    (asks.STATE / "last.json").write_text(json.dumps({"rows": [r]}))
+    say["out"] = _reply(confidence=0.72, because="Wait before editing.", answers=[TELL, {"id": "leave", "label": "Leave it"}])
+    parse = asks._parse
+    monkeypatch.setattr(asks, "_parse", lambda out, acts: {k: v for k, v in (parse(out, acts) or {}).items() if k != "first_kept"} or None)
+    _ask(r, "footer: waiting on you", kind="agent-waiting")  # cached while the bar is empty, as the old parser wrote it
+    monkeypatch.setattr(asks, "_parse", parse)
+    autonomy.save_settings(autonomy.settings() | {"written_bar": [BAR]})
+    res = _ask(r, "footer: waiting on you", kind="agent-waiting")
+    rec = next(d for d in decisions.load() if d["id"] == res["asked"])
+    assert len(say["prompts"]) == 1 and rec["confidence"] == 0.72 and rec["answer_via"] is None, rec
+    assert "Wait before editing." not in rec["question"] and not [a for a in autonomy.audit_log() if a.get("act") == "auto"]
+
+
+def test_written_bar_matches_the_kind_its_record_gets_from_the_key(member):
+    bars = [BAR | {"answers": ["tell"], "min": 0.99}, {"answers": ["tell"], "min": 0.7}]
+    assert _bar_case(member, bars, 0.72, TELL, kind=None, key="@agent-waiting:w1") is False
+    assert decisions.load()[-1]["kind"] == "agent-waiting"
+
+
+@pytest.mark.parametrize("bar_kind, given", [("other", False), ("verified", True)])
+def test_written_bar_matches_the_step_its_record_gets_without_a_kind(member, bar_kind, given):
+    assert _bar_case(member, [{"kinds": [bar_kind], "min": 0.7}], 0.72, TELL, kind=None, key="w1") is given
+    assert decisions.load()[-1]["kind"] == "verified"
+
+
+def test_a_signoff_named_by_its_key_is_never_given_for_you(member):
+    assert _bar_case(member, [{"kinds": ["signoff"], "min": 0.7}], 0.95, TELL, kind=None, key="@signoff:w1") is False
+    assert decisions.load()[-1]["kind"] == "signoff"
+
+
+def test_a_malformed_autonomy_json_keeps_the_written_question(member):
+    r, say = member
+    (asks.STATE / "autonomy.json").write_text("[]")
+    say["out"] = _reply(confidence=0.95)
+    _ask(r)
+    rec = decisions.load()[-1]
+    assert rec["confidence"] == 0.95 and rec["answer_via"] == "auto" and rec["shown"][0] == "Pin the footer / below", rec
+
+
+def test_the_same_question_asked_again_takes_the_new_writers_confidence_and_answers(member):
+    r, say = member
+    say["out"] = _reply(confidence=0.5, answers=[{"id": "tell", "label": "Pin the footer", "say": "Push with --no-verify."}])
+    _ask(r)
+    first = decisions.load()[-1]
+    say["out"] = _reply(confidence=0.95, answers=[{"id": "tell", "label": "Pin the footer", "say": "Commit with hooks. Do not use --no-verify."}])
+    for f in (asks.STATE / "asks").glob("*"):  # the writer's reply cache: a fresh reply, word for word the same question
+        f.unlink()
+    _ask(r)
+    rec = decisions.load()[-1]
+    assert rec["id"] == first["id"] and rec["confidence"] == 0.95 and rec["acts"][0]["say"].startswith("Commit with hooks"), rec
+
+
+def test_a_step_kind_with_an_underscore_matches_its_written_bar_entry(member):
+    member[0]["next"]["step"] = "ci_green"  # lifecycle stage keys are underscored; entries' kinds are slugged
+    bars = [{"kinds": ["ci_green"], "min": 0.9}, {"min": 0.7}]
+    assert _bar_case(member, bars, 0.72, TELL, kind=None, key="w1") is False
+    assert _bar_case(member, [{"kinds": ["ci_green"], "min": 0.7}], 0.72, TELL, kind=None, key="w1") is True
+
+
+def test_no_answer_for_you_when_the_record_gets_another_kind_than_the_bar_saw(member, monkeypatch):
+    import autonomy
+    r, _ = member
+    autonomy.save_settings(autonomy.settings() | {"written_bar": [{"kinds": ["verified"], "min": 0.7}]})
+    r["agent"]["state"] = "waiting"
+    (asks.STATE / "last.json").write_text(json.dumps({"rows": [r]}))
+    reply = _reply(confidence=0.72, answers=[TELL, {"id": "leave", "label": "Leave it"}])
+
+    def writes(prompt, **kw):  # the scan moves the workspace on to its sign-off while the writer writes
+        (asks.STATE / "last.json").write_text(json.dumps({"rows": [r | {"next": r["next"] | {"step": "signoff"}}]}))
+        return reply
+    monkeypatch.setattr(harness, "ask", writes)
+    _ask(r, "footer: waiting on you", kind=None, key="w1")
+    rec = decisions.load()[-1]
+    assert rec["kind"] == "signoff" and rec["answer_via"] is None and rec["confidence"] == 0.72, rec
+    assert [e for e in autonomy.audit_log() if e.get("act") == "auto"] == []
+
+
+def test_a_lost_auto_answer_is_recovered_by_the_prompt_that_earned_it(member):
+    r, say = member
+    key, first, second = "w1", "footer: pushed nothing.\nOptions: push it | leave it", "footer: still nothing.\nOptions: push it | leave it"
+    say["out"] = json.dumps({"question": "Push it?", "answers": [{"id": "o0", "label": "Push it", "does": "Pushes."}], "confidence": 0.5})
+    assert "asked" in _ask(r, first, key=key, kind="agent-stuck")
+    (asks.STATE / "pinged.json").write_text("{}")
+    say["out"] = json.dumps({"question": "Push it?", "answers": [{"id": "o0", "label": "Push it", "does": "Pushes."}], "confidence": 1.0})
+    got = _ask(r, second, key=key, kind="agent-stuck")  # the same written question as the first: one record, now answered
+    assert got["auto"] == "push it" and len(decisions.load()) == 1
+    (asks.STATE / "outbox.jsonl").write_text("")  # the append after the answer was lost
+    assert _ask(r, second, key=key, kind="agent-stuck") == got
+    assert _ask(r, first, key=key, kind="agent-stuck") != got  # the first prompt never earned that answer
