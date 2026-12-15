@@ -182,6 +182,13 @@ extension App {
         DispatchQueue.main.async { self.window.makeFirstResponder(self.fluid) }  // pull focus out of the native chat composer so j/k/1-9/Esc hit the queue
         fluid.callJS("window.mc && mc.queue", [away])
     }
+    /// Opens the Decision Queue in Desk Round mode (from a round banner click).
+    func openRound(settled: Int = 0, slot: String = "") {
+        lastQueue = Date(); greenlight.inboxOpen = false
+        if !headedUp { ride(up: true) } else if !riding { show() }
+        DispatchQueue.main.async { self.window.makeFirstResponder(self.fluid) }
+        fluid.callJS("window.mc && mc.round", [["settled": max(0, settled), "slot": slot]])
+    }
     /// Opens the Decision Queue directly (never toggles shut), e.g. from a post-away-hours morning summary banner.
     func openDecisionQueue() {
         greenlight.inboxOpen = false

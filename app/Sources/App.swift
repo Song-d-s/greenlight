@@ -118,6 +118,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         greenlight.onAnswer = { [weak self] q, text, state, why in  // the rows it's about leave "needs you" now, and hear each step
             guard let self else { return }
             let ws = q.ws ?? q.rows ?? q.about.map { [$0] } ?? []
+            if state == "failed" || state == "stale" {  // waiting again (or closed): the queue's list first, so its row is back with the word, not a tick later
+                let dq = self.greenlight.decisionsKey
+                if self.pushedDecisions != dq { self.pushedDecisions = dq; let d = self.greenlight.decisions; self.webs.forEach { $0.callJS("window.mc && mc.decisions", [d]) } }
+            }
             self.broadcastJS("window.mc && mc.answerState", [["id": q.id.uuidString, "ws": ws, "q": q.text, "text": text, "options": q.options, "state": state,
                                                               "why": why as Any? ?? NSNull()].merging(self.greenlight.hostFields(q)) { $1 }])
         }
@@ -622,6 +626,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         snapHostByName = byName
         snapHostByPath = byPath
         rebuildWorkspaceHostIndex()
+    }
+
+    /// A round counts what the board and the outboxes hold: every host's snapshot is in (the server's and, macSide, this Mac's),
+    /// and each outbox has replayed its backlog (Core.deskReady).
+    var deskInputsReady: Bool {
+        Core.deskInputsReady(hostLocal: isLocalHost(host), macSide: macSide, serverBoard: serverSnapObj != nil, localBoard: localSnapObj != nil,
+                             serverOutbox: greenlight.outboxReplayed(host), localOutbox: greenlight.outboxReplayed("local"),
+                             reconciled: greenlight.sendsReconciled)
     }
 
     private func publishDashSnap(heartbeat: Bool = false) {
@@ -2894,6 +2906,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             if projectsLoaded { refreshProjects() } }
         if greenlight.run != nil { greenlight.now = Date() }
         greenlight.checkIn()
+        greenlight.deskReady = deskInputsReady
+        greenlight.checkRound()
         greenlight.watchTurn()  // one held back by a running turn or the 5-minute gap
         greenlight.flushAwayHeld()
         if let p = treesProc, Date().timeIntervalSince(treesAt) > 60 { p.terminate() }  // hung (a dead link, a sleep): its exit marks the list stale, the next tick asks again
@@ -2916,7 +2930,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             }
         }
         let hasPendingApprovals = greenlight.msgs.contains { !$0.approvals.isEmpty && $0.decided == nil }
-        let dqSig = "\(greenlight.questionsRev):\(greenlight.approvalsRev):\(greenlight.run != nil):\(greenlight.clearing != 0):\(greenlight.isClaude):\(host):\(greenlight.chatHost)"
+        let dqSig = "\(greenlight.questionsRev):\(greenlight.approvalsRev):\(greenlight.run != nil):\(greenlight.clearing != 0):\(greenlight.isClaude):\(greenlight.pendingRound?.slot ?? ""):\(host):\(greenlight.chatHost)"
         if pushedDecisions.isEmpty || hasPendingApprovals || pushedDecisionsSig != dqSig {
             pushedDecisionsSig = dqSig
             let dq = greenlight.decisionsKey  // the Decision Queue's pings and Chief approvals (⌘⇧U), re-pushed when any changes
@@ -3323,9 +3337,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         done()
     }
 
-    /// A banner clicked (not replied to), by its userInfo: a Basement ping's pane, else the inbox in Center.
+    /// A banner clicked (not replied to), by its userInfo: a Desk round, a Basement ping's pane, else the inbox in Center.
     func bannerClicked(_ info: [AnyHashable: Any]) {
         greenlight.recordPingOpen(info: info, via: "banner")
+        if let round = info["round"] as? [String: Any] {
+            let slot = round["slot"] as? String ?? ""
+            openRound(settled: greenlight.roundBannerSettled(slot: slot, settled: (round["settled"] as? NSNumber)?.intValue ?? 0), slot: slot)
+            return
+        }
         if let p = info["pane"] as? [String: Any], let wid = p["wid"] as? Int, let number = p["windowNumber"] as? Int, let id = p["pane"] as? Int {
             return toPane(wid: wid, windowNumber: number, pane: id, ws: p["ws"] as? String ?? "", session: p["session"] as? String ?? "")
         }

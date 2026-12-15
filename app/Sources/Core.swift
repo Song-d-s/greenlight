@@ -81,6 +81,7 @@ final class Core: ObservableObject {
         }
         both(\.model, \.$model); both(\.effort, \.$effort); both(\.modelFallbacks, \.$modelFallbacks); both(\.name, \.$name); both(\.verbose, \.$verbose)
         both(\.liveLine, \.$liveLine); both(\.vim, \.$vim); both(\.vimStart, \.$vimStart); both(\.look, \.$look); both(\.sent, \.$sent)
+        both(\.bannerBudget, \.$bannerBudget); both(\.alwaysInterrupt, \.$alwaysInterrupt); both(\.roundTimes, \.$roundTimes)  // a second Center's banners spend the same budget
         hostMetrics = m.hostMetrics
         $settingsOpen.filter { $0 }.sink { [weak self, weak m] _ in m?.settingsOpen = true; DispatchQueue.main.async { self?.settingsOpen = false } }.store(in: &subs)
     }
@@ -626,6 +627,12 @@ final class Core: ObservableObject {
     /// through deliver(), even one the in-flight cap stopped tracking.
     private var launchPending = Set<UUID>()  // set in init, from questions.json
     private var reconciling = Set<UUID>(), reconcileBackoff: [String: TimeInterval] = [:], reconcileRetrying = Set<String>()  // by hostNorm
+    /// No answer an earlier run left sending still waits for its host's first word (Desk rounds count what that word restores).
+    /// A host whose lookup failed counts as settled: its retries go on, but a dead link never holds a round back.
+    var sendsReconciled: Bool {
+        !questions.contains { launchPending.contains($0.id) && $0.ping && $0.answer != nil && $0.sending != nil
+            && reconcileBackoff[hostNorm(askedOn($0))] == nil }
+    }
     /// Runs a reconcile retry later (tests: capture it and run it themselves).
     var scheduleReconcile: (TimeInterval, @escaping () -> Void) -> Void = { secs, run in DispatchQueue.main.asyncAfter(deadline: .now() + secs, execute: run) }
     /// How long after an answer started sending a relaunch waits before asking about it: a quit's own decisions.answer may still be writing.
@@ -1056,6 +1063,7 @@ final class Core: ObservableObject {
             let ws = (q.ws?.isEmpty == false ? q.ws : nil) ?? q.about.map { [$0] } ?? []
             var row: [String: Any] = ["id": q.id.uuidString, "text": q.text, "options": q.options, "ts": q.ts.timeIntervalSince1970, "ws": ws, "ping": q.ping, "delivery": q.deliveryPolicy]
                 .merging(hostFields(q)) { $1 }
+            if let k = q.kind, !k.isEmpty { row["kind"] = k }
             if let s = q.suggest { row["suggest"] = ["choice": s.choice, "prob": s.prob, "count": s.count, "agree": s.agree] }
             return row
         }
@@ -1065,7 +1073,9 @@ final class Core: ObservableObject {
              "switchTo": canApprove(m) ? "" : harnessDisplayName(m.approvals.first(where: \.runnable)?.engine ?? "claude"),
              "calls": m.approvals.map { ["tool": $0.tool, "what": String($0.what.prefix(4000)), "kind": $0.kind ?? "rule", "always": $0.always ?? []] }]
         }
-        return ["pings": pings, "approvals": approvals, "busy": run != nil || clearing != 0, "claude": isClaude]
+        var out: [String: Any] = ["pings": pings, "approvals": approvals, "busy": run != nil || clearing != 0, "claude": isClaude]
+        if let pr = pendingRound { out["round"] = ["slot": pr.slot, "settled": pr.settled] }
+        return out
     }
     var decisionsKey: String {
         (try? JSONSerialization.data(withJSONObject: decisions, options: [.sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? ""
@@ -1152,7 +1162,7 @@ final class Core: ObservableObject {
                 self.answerLanded(q, text, r["agent"] as? Bool == true ? "sent" : "done")
             case "chief":  // recorded (an id), or Chief's turn records it: Sent once it has; its turn's end is the last word
                 if r["id"] != nil { self.onAnswer(q, text, "sent", nil) }
-                self.send(msg, shown: text, on: h, answering: Answering(q: q, text: text))
+                self.send(msg, shown: text, on: h, answering: Answering(q: q, text: text, recorded: r["id"] != nil))
             case "stale":  // closed or answered otherwise there: it stays closed here too; the dashboard offers a question written for now
                 let closed = self.answersSending.removeValue(forKey: q.id)?.closed  // superseded here first: that stands over a later resolve's reason
                 self.unmarkSending(q.id)
@@ -1879,7 +1889,9 @@ final class Core: ObservableObject {
 
     private func finish(_ r: Run, ok: Bool, text: String, questionStatus: String? = nil, questionID: String? = nil) {
         ud.removeObject(forKey: pendingKey)
-        if let a = r.answering { if ok && !r.stopping { answerLanded(a.q, a.text, "done") } else { answerBack(a.q, a.text, "failed", String(text.prefix(200))) } }
+        if let a = r.answering {  // a failed turn sends the question back, unless its host already recorded the answer (it stands there)
+            if ok && !r.stopping { answerLanded(a.q, a.text, "done") } else if a.recorded { settleAnswer(a.q.id) } else { answerBack(a.q, a.text, "failed", String(text.prefix(200))) }
+        }
         if !ok { keepDone(r.told + doneSince); r.told = [] }  // Chief may not have heard them: the next turn says them again
         log(.chief, name, ok ? .status : .failed, (ok ? "replied in \(fmt(Date().timeIntervalSince(r.start)))" : "ended: \(text)")
             + (outTok > 0 ? " · ↓ \(kfmt(outTok)) tokens" : "") + (ok && r.watch && text.lowercased().hasPrefix("(nothing)") ? " · nothing to ask" : ""))
@@ -1976,7 +1988,7 @@ final class Core: ObservableObject {
             let title = r.checkIn ? "\(name): what to work on next" : r.watch ? "\(name) asks" : "Done: \(r.question.prefix(60))"
             notify(title: title, body: String(said.prefix(240)), subtitle: r.checkIn || r.watch ? nil : fmt(m.duration),
                    reply: !st.questionExpired, questionID: chatQ?.id, freeform: !st.questionExpired, delivery: r.delivery,
-                   pingKind: turnKind, ts: chatQ?.ts ?? Date())
+                   pingKind: turnKind, ts: chatQ?.ts ?? Date(), budget: (r.checkIn || r.watch) && chatQ?.inQueue == true)  // Chief's own question waits for a round; a reply you're waiting on doesn't
         }
         if !doReset && !hasPendingApproval { next() }  // a reset sends it once clear; pending approvals wait for a decision
     }
@@ -1998,7 +2010,7 @@ final class Core: ObservableObject {
     /// Tails `h`'s outbox.jsonl: the configured host's, and (macSide) this Mac's too, whose scan asks about its own workspaces.
     func tailOutbox(on h: String = host) {
         let n = seen(h), from = n < 0 ? "$(wc -l < \"$f\" | tr -d ' ')" : "\(n)", main = sameHost(h, host)
-        let p = ssh("f=\(shellPath(hostPaths(for: h).home))/outbox.jsonl; touch \"$f\"; n=\(from); echo \"#start $n\"; tail -n +$((n+1)) -F \"$f\" 2>/dev/null",
+        let p = ssh("f=\(shellPath(hostPaths(for: h).home))/outbox.jsonl; touch \"$f\"; n=\(from); echo \"#start $n $(wc -l < \"$f\" | tr -d ' ')\"; tail -n +$((n+1)) -F \"$f\" 2>/dev/null",
             on: h, mux: false,
             onLine: { [weak self] l in self?.ping(l, from: h) },
             onExit: { [weak self] _ in  // network drop, sleep, host reboot: reconnect
@@ -2011,7 +2023,9 @@ final class Core: ObservableObject {
 
     func ping(_ l: String, from h: String = host) {
         if l.hasPrefix("#start ") {
-            setSeen(Int(l.dropFirst(7).trimmingCharacters(in: .whitespaces)) ?? 0, h)
+            let nums = l.dropFirst(7).split(separator: " ").compactMap { Int($0) }  // "#start <from> <lines then>"
+            setSeen(nums.first ?? 0, h)
+            outboxEnd[hostNorm(h)] = nums.count > 1 ? nums[1] : nums.first ?? 0  // the backlog it replays ends there
             outboxStarted[hostNorm(h)] = Self.outboxNow()
             if sameHost(h, host) { serverConnected = true; syncConnected() }
             reconcileSending(on: h)  // an answer the last run quit while sending
@@ -2031,6 +2045,7 @@ final class Core: ObservableObject {
                 questions[i].awayHeldAt = nil
                 activeBannerIDs.remove(bannerKey(for: questions[i]))
                 if replyingTo == questions[i].id { replyingTo = nil }
+                if questions[i].inQueue { noteDeskSettled(at: (j["ts"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date()) }
             }
             return
         }
@@ -2041,10 +2056,11 @@ final class Core: ObservableObject {
         let ws = (j["ws"] as? [String])?.filter { !$0.isEmpty }
         let delivery = normalizeDelivery(j["delivery"] as? String)
         let auto = j["auto"] as? [String: Any], aid = auto?["id"] as? String, chose = auto?["choice"] as? String
+        let exempt = (j["kind"] as? String).map { alwaysInterruptSet.contains(Self.normalizePingKind($0)) } == true  // a custom kind's ping_kind is "custom"
         if aid == nil, let i = questions.firstIndex(where: { mine($0) && $0.answer == nil && $0.text == text && $0.options == options && $0.key == key && $0.deliveryPolicy == delivery }) {
             if let r = j["record"] as? String, questions[i].record != r { questions[i].record = r }  // asked again under a new record (its head moved): answer that one
-            if questions[i].kind != pk {  // re-classified: a held one is released by its new kind, its banner rebuilt with it (flushAwayHeld)
-                questions[i].kind = pk
+            if questions[i].kind != pk || (questions[i].budgetExempt == true) != exempt {  // re-classified: a held one is released by its new kind, its banner rebuilt with it (flushAwayHeld)
+                questions[i].kind = pk; questions[i].budgetExempt = exempt ? true : nil
                 heldBanners.removeAll { $0.questionID == questions[i].id }
             }
             logNotify(pingKind: pk, shown: false, why: bannerSuppression(pk, delivery: delivery) ?? "replaced", reply: session == 0)  // a desk/board/quiet/away repeat never had a banner to replace
@@ -2075,9 +2091,10 @@ final class Core: ObservableObject {
             q.suggest = Suggest(choice: ch, prob: (s["prob"] as? NSNumber)?.doubleValue ?? 0, count: (s["count"] as? NSNumber)?.intValue ?? 0,
                                 agree: (s["agree"] as? NSNumber)?.intValue ?? 0)
         }
+        if exempt { q.budgetExempt = true }  // kept for a banner rebuilt after a restart (flushAwayHeld), which only has `kind` (pk)
         questions.append(q)
         if !popoverShown() && fresh && q.inQueue { unread += 1; missed += 1 }
-        notify(title: name, body: text, subtitle: nil, reply: true, id: nid, questionID: q.id, delivery: q.deliveryPolicy, pingKind: pk, ts: q.ts)
+        notify(title: name, body: text, subtitle: nil, reply: true, id: nid, questionID: q.id, delivery: q.deliveryPolicy, pingKind: pk, ts: q.ts, budget: !exempt)
     }
 
     static let notifyWhyTokens: Set<String> = ["shown", "quiet", "policy_desk", "policy_board", "replaced", "away", "budget"]
@@ -2172,6 +2189,285 @@ final class Core: ObservableObject {
         Diag.event("ping_open", fields)
     }
 
+    // MARK: The Desk: scheduled rounds and daily interrupt budget (#644)
+
+    static let defaultRoundTimes = ["08:30", "12:30", "16:30", "00:30"]
+    static let defaultBannerBudget = 3
+    static let defaultAlwaysInterrupt = ["ci-outage", "forge-outage", "automation-failed"]
+    static let roundCatchUpSecs: TimeInterval = 30 * 60
+
+    struct RoundState: Equatable {
+        let slot: String
+        let n: Int
+        let settled: Int
+    }
+
+    // --uitest starts with no rounds and no budget unless a test sets them: the wall clock mustn't post a round banner, or a
+    // fourth banner vanish, mid-suite (its tests read `lastBanner`).
+    @Published var roundTimes: [String] = ud.stringArray(forKey: "roundTimes") ?? (uitest ? [] : Core.defaultRoundTimes) {
+        didSet { ud.set(roundTimes, forKey: "roundTimes"); deskCaughtUp = true }  // a schedule set now never reaches back to the launch
+    }
+    @Published var roundTimesDraft = ""  // the Settings field's text: syncDeskDrafts fills it when the pane appears
+    @Published var bannerBudget: Int = (ud.object(forKey: "bannerBudget") as? Int) ?? (uitest ? -1 : Core.defaultBannerBudget) {
+        didSet { ud.set(bannerBudget, forKey: "bannerBudget") }
+    }
+    @Published var alwaysInterrupt: [String] = ud.stringArray(forKey: "alwaysInterrupt") ?? Core.defaultAlwaysInterrupt {
+        didSet { ud.set(alwaysInterrupt, forKey: "alwaysInterrupt") }
+    }
+    @Published var alwaysInterruptDraft = ""
+    func syncDeskDrafts() {
+        roundTimesDraft = roundTimes.joined(separator: ", "); roundTimesError = nil  // the saved times again: nothing invalid shows
+        alwaysInterruptDraft = alwaysInterrupt.joined(separator: ", ")
+    }
+    /// Set when the last edit had a time that isn't one (25:00, 9:72): nothing was saved, so a typo never silently turns rounds off.
+    @Published var roundTimesError: String?
+    func commitRoundTimes() {
+        let bad = Self.invalidRoundTimes(roundTimesDraft)
+        guard bad.isEmpty else {
+            let kept = roundTimes.isEmpty ? "Rounds stay off." : "Kept \(roundTimes.joined(separator: ", "))."
+            roundTimesError = "\(bad.joined(separator: ", ")) \(bad.count == 1 ? "isn’t a time" : "aren’t times") (HH:MM, 00:00–23:59). \(kept)"
+            return
+        }
+        let parsed = Self.parseRoundTimesCSV(roundTimesDraft)
+        roundTimesError = nil
+        roundTimes = parsed
+        roundTimesDraft = parsed.joined(separator: ", ")
+    }
+    func commitAlwaysInterrupt() {
+        let parsed = Self.parseAlwaysInterruptCSV(alwaysInterruptDraft)
+        alwaysInterrupt = parsed
+        alwaysInterruptDraft = parsed.joined(separator: ", ")
+    }
+    /// Desk items settled without you since the last round: `deskSettled` counts ones older than any slot still to be checked
+    /// (an older build's count, or the oldest past 500 that settled before the last slot time), `deskSettledTs` holds when the
+    /// rest settled (epoch secs, the resolve line's `ts`). A round counts only those settled before its slot time, so one
+    /// settling after an empty slot waits for the next round.
+    var deskSettledBase: Int { max(0, ud.integer(forKey: "deskSettled")) }
+    var deskSettledBaseTs: Double { ud.double(forKey: "deskSettledBaseTs") }  // the latest folded into the base: it counts only for a slot after that
+    var deskSettledTimes: [Double] { ud.array(forKey: "deskSettledTs") as? [Double] ?? [] }
+    /// foldBefore: past 500 timestamps, only ones before it fold into the base (the last slot time passed: every later
+    /// round's cutoff is past it, so they count the same there); newer ones keep their time, so no fold straddles a slot.
+    func setDeskSettled(base: Int, baseTs: Double = 0, times: [Double], foldBefore: Double = 0) {
+        let sorted = times.sorted()
+        let over = min(max(0, sorted.count - 500), sorted.prefix { $0 < foldBefore }.count)
+        let folded = sorted.prefix(over).max() ?? 0
+        ud.set(max(0, base) + over, forKey: "deskSettled"); ud.set(Array(sorted.dropFirst(over)), forKey: "deskSettledTs")
+        ud.set(max(base > 0 ? baseTs : 0, folded), forKey: "deskSettledBaseTs")
+    }
+    /// The latest round slot time at or before `now` (today's or yesterday's), nil with no round times.
+    func lastSlotTime(before now: Date, calendar: Calendar = .current) -> Date? {
+        var best: Date?
+        for dayOffset in [-1, 0] {
+            guard let base = calendar.date(byAdding: .day, value: dayOffset, to: now) else { continue }
+            var comps = calendar.dateComponents([.year, .month, .day], from: base)
+            for s in Self.parseRoundTimes(roundTimes) {
+                comps.hour = s.hour; comps.minute = s.minute; comps.second = 0
+                if let d = calendar.date(from: comps), d <= now, best.map({ d > $0 }) ?? true { best = d }
+            }
+        }
+        return best
+    }
+    var deskSettledSinceLastRound: Int {
+        get { deskSettledBase + deskSettledTimes.count }
+        set { setDeskSettled(base: newValue, times: []) }
+    }
+    func noteDeskSettled(at ts: Date, now: Date = Date(), calendar: Calendar = .current) {
+        let foldBefore = Self.parseRoundTimes(roundTimes).isEmpty ? Double.infinity : lastSlotTime(before: now, calendar: calendar)?.timeIntervalSince1970 ?? 0
+        setDeskSettled(base: deskSettledBase, baseTs: deskSettledBaseTs, times: deskSettledTimes + [ts.timeIntervalSince1970], foldBefore: foldBefore)
+    }
+    var lastRoundSlot: String {
+        get { ud.string(forKey: "lastRoundSlot") ?? "" }
+        set { ud.set(newValue, forKey: "lastRoundSlot") }
+    }
+    /// The round whose banner fired and whose queue hasn't been worked yet: kept in `ud`, so a restart (or a banner Quiet
+    /// held back) still opens "Start round" with its settled count.
+    var pendingRound: RoundState? {
+        get {
+            guard let d = ud.dictionary(forKey: "pendingRound"), let slot = d["slot"] as? String, !slot.isEmpty else { return nil }
+            return RoundState(slot: slot, n: max(0, d["n"] as? Int ?? 0), settled: max(0, d["settled"] as? Int ?? 0))
+        }
+        set {
+            if let r = newValue { ud.set(["slot": r.slot, "n": r.n, "settled": r.settled], forKey: "pendingRound") } else { ud.removeObject(forKey: "pendingRound") }
+        }
+    }
+    /// The slots rounds were logged for (the last 8, a couple of days): a click on one's banner after reopens the queue without its settled count again.
+    var recordedRoundSlots: [String] {
+        get { ud.stringArray(forKey: "recordedRoundSlots") ?? [] }
+        set { ud.set(Array(newValue.suffix(8)), forKey: "recordedRoundSlots") }
+    }
+    /// A slot that was empty when checked: it stays open in its window only for pings from before it, the outbox replaying after a
+    /// launch or wake. Kept in `ud`, so a relaunch inside its window doesn't announce a question asked after it (verify send-back).
+    var emptySlot: String {
+        get { ud.string(forKey: "deskEmptySlot") ?? "" }
+        set { ud.set(newValue, forKey: "deskEmptySlot") }
+    }
+    /// The round's inputs are in: the board from every host it streams, and each outbox's backlog (App.deskInputsReady). Until
+    /// then a launch has no workspaces yet, so a slot is neither announced short nor marked empty (verify send-back: 10 of 12,
+    /// and a board-only catch-up skipped). A host that never answers stops holding it back after `deskReadyWait`.
+    var deskReady = false
+    var deskSince = Date()
+    static let deskReadyWait: TimeInterval = 180
+    /// A slot due at launch stays due until the first check with its inputs in, however long they take (verify review: a launch
+    /// at 08:59:58 must still get 08:30's round, and one whose host is out until 09:04 too). Only slots before the launch.
+    private var deskCaughtUp = false
+    /// App.deskInputsReady's rule: the board from every host it streams (the server's, and this Mac's when macSide; with greenlight
+    /// on this Mac, either), each outbox's backlog read, and no cut-off answer still waiting for its host's word.
+    static func deskInputsReady(hostLocal: Bool, macSide: Bool, serverBoard: Bool, localBoard: Bool, serverOutbox: Bool, localOutbox: Bool, reconciled: Bool) -> Bool {
+        let board = hostLocal ? serverBoard || localBoard : serverBoard && (!macSide || localBoard)
+        return board && serverOutbox && (!macSide || localOutbox) && reconciled
+    }
+    /// Each host's outbox length when its tail started (its `#start` line): once that many lines are read, its backlog is in.
+    private(set) var outboxEnd = [String: Int]()
+    func outboxReplayed(_ h: String) -> Bool { outboxEnd[hostNorm(h)].map { seen(h) >= $0 } ?? false }
+    func roundBannerSettled(slot: String, settled: Int) -> Int { !slot.isEmpty && recordedRoundSlots.contains(slot) ? 0 : max(0, settled) }
+
+    var alwaysInterruptSet: Set<String> {
+        Set(alwaysInterrupt.map { Self.normalizePingKind($0) })
+    }
+
+    static func parseRoundTimes(_ raw: [String]) -> [(hour: Int, minute: Int, label: String)] {
+        var seen = Set<Int>()
+        var out: [(hour: Int, minute: Int, label: String)] = []
+        for item in raw {
+            let s = item.trimmingCharacters(in: .whitespacesAndNewlines)
+            let parts = s.split(separator: ":", omittingEmptySubsequences: false)
+            guard parts.count == 2,
+                  let h = Int(parts[0]), let m = Int(parts[1]),
+                  (0...23).contains(h), (0...59).contains(m) else { continue }
+            let key = h * 60 + m
+            if seen.insert(key).inserted {
+                out.append((h, m, String(format: "%02d:%02d", h, m)))
+            }
+        }
+        return out.sorted { ($0.hour * 60 + $0.minute) < ($1.hour * 60 + $1.minute) }
+    }
+
+    static func roundTimeTokens(_ text: String) -> [String] { text.split(whereSeparator: { $0 == "," || $0.isWhitespace }).map(String.init) }
+    static func parseRoundTimesCSV(_ text: String) -> [String] { parseRoundTimes(roundTimeTokens(text)).map(\.label) }
+    static func invalidRoundTimes(_ text: String) -> [String] { roundTimeTokens(text).filter { parseRoundTimes([$0]).isEmpty } }
+
+    static func parseAlwaysInterruptCSV(_ text: String) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for raw in text.split(whereSeparator: { $0 == "," || $0 == "\n" }) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let tok = normalizePingKind(trimmed)
+            guard tok != "other" || trimmed.lowercased() == "other" else { continue }
+            if seen.insert(tok).inserted { out.append(tok) }
+        }
+        return out
+    }
+
+    static func localDayKey(_ date: Date, calendar: Calendar = .current) -> String {
+        let c = calendar.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
+    }
+
+    func bannerBudgetUsed(on now: Date = Date(), calendar: Calendar = .current) -> Int {
+        let day = Self.localDayKey(now, calendar: calendar)
+        guard ud.string(forKey: "bannerBudgetDay") == day else { return 0 }
+        return max(0, ud.integer(forKey: "bannerBudgetUsed"))
+    }
+
+    private func setBannerBudgetUsed(_ count: Int, day: String) {
+        ud.set(day, forKey: "bannerBudgetDay")
+        ud.set(max(0, count), forKey: "bannerBudgetUsed")
+    }
+
+    func resetBannerBudget() {
+        ud.removeObject(forKey: "bannerBudgetDay")
+        ud.removeObject(forKey: "bannerBudgetUsed")
+    }
+
+    /// Actionable decisions waiting across pings, Chief approvals, and board workspaces (matches dashboard.html's dqCount).
+    func roundDecisionCount(now: Date = Date()) -> Int {
+        let actionablePings = waiting.filter { !$0.ping || !$0.options.isEmpty }.count
+        let openApprovals = msgs.filter {
+            $0.decided == nil && !$0.approvals.isEmpty && ($0.approvalsAt.map { now.timeIntervalSince($0) < Self.approvalTTL } ?? true)
+        }.count
+        // a workspace an open question names (board-only pings too) is lifted to "needs" by the page's lift(): its question is
+        // the decision, so dqAll offers no separate raised row for it (askedKey matches its askedHere, host by host)
+        let asked = Set(openQuestions.flatMap { q in (q.ws ?? []).map { askedKey($0, askedOn(q)) } })
+        var boardDecisions = 0
+        for p in pucks {
+            let owner = p["owner"] as? String ?? ""
+            let hidden = p["hidden"] as? Bool ?? false
+            if hidden || owner == "parked" { continue }
+            if agentState(p) == "waiting" { boardDecisions += 1 }
+            if p["steward_drift"] != nil && !(p["steward_drift"] is NSNull) { boardDecisions += 1 }
+            if p["state"] as? String == "raised" && !asked.contains(askedKey(p["name"] as? String ?? "", p["_runHost"] as? String)) { boardDecisions += 1 }
+        }
+        return actionablePings + openApprovals + boardDecisions
+    }
+
+    /// Checks whether a scheduled round slot is due; fires at most once per slot with "Round: N decisions, M settled without you".
+    @discardableResult
+    func checkRound(now: Date = Date(), calendar: Calendar = .current) -> RoundState? {
+        let slots = Self.parseRoundTimes(roundTimes)
+        let timedOut = now.timeIntervalSince(deskSince) >= Self.deskReadyWait
+        let launchWindow = !deskCaughtUp  // until a check with every input in, a slot due at launch stays due
+        if deskReady { deskCaughtUp = true }  // with rounds off too: turning them on later never reaches back to the launch
+        guard !slots.isEmpty, deskReady || timedOut else { return nil }
+        var due: (slotKey: String, date: Date)?
+        var latestPast = Date.distantPast  // a launch slot stays due only while no later slot has passed
+        for dayOffset in [-1, 0] {
+            guard let baseDate = calendar.date(byAdding: .day, value: dayOffset, to: now) else { continue }
+            let dayParts = calendar.dateComponents([.year, .month, .day], from: baseDate)
+            for s in slots {
+                var comps = dayParts; comps.hour = s.hour; comps.minute = s.minute; comps.second = 0
+                if let d = calendar.date(from: comps), d <= now, d > latestPast { latestPast = d }
+            }
+        }
+        for dayOffset in [-1, 0] {
+            guard let baseDate = calendar.date(byAdding: .day, value: dayOffset, to: now) else { continue }
+            let day = Self.localDayKey(baseDate, calendar: calendar)
+            let dayParts = calendar.dateComponents([.year, .month, .day], from: baseDate)
+            for s in slots {
+                var comps = dayParts
+                comps.hour = s.hour; comps.minute = s.minute; comps.second = 0
+                guard let slotDate = calendar.date(from: comps) else { continue }
+                let delta = now.timeIntervalSince(slotDate)
+                let dueAtLaunch = launchWindow && slotDate == latestPast && slotDate <= deskSince && deskSince.timeIntervalSince(slotDate) < Self.roundCatchUpSecs
+                if delta >= 0 && (delta < Self.roundCatchUpSecs || dueAtLaunch) {
+                    if due == nil || slotDate > due!.date { due = ("\(day) \(s.label)", slotDate) }
+                }
+            }
+        }
+        guard let due, due.slotKey != lastRoundSlot else { return nil }
+        let n = roundDecisionCount(now: now)
+        let settledTimes = deskSettledTimes, cutoff = due.date.timeIntervalSince1970
+        let baseIn = deskSettledBaseTs < cutoff ? deskSettledBase : 0  // folded ones all settled before this slot, or all wait with the rest
+        let settled = baseIn + settledTimes.filter { $0 < cutoff }.count  // settled at or after the slot time (whole seconds): the next round's
+        guard n > 0 || settled > 0 else {
+            if deskReady { emptySlot = due.slotKey }  // past the wait with a host still out, the board may be missing: not known empty
+            return nil
+        }
+        if emptySlot == due.slotKey && settled == 0 && !waiting.contains(where: { (!$0.ping || !$0.options.isEmpty) && $0.ts <= due.date }) {
+            return nil  // empty at its time, and only newer items since: they had their own banners and wait for the next round
+        }
+        lastRoundSlot = due.slotKey; deskCaughtUp = true  // fired: the launch's slot is spent
+        setDeskSettled(base: deskSettledBase - baseIn, baseTs: deskSettledBaseTs, times: settledTimes.filter { $0 >= cutoff })
+        let state = RoundState(slot: due.slotKey, n: n, settled: settled)
+        pendingRound = state
+        let body = "Round: \(n) \(n == 1 ? "decision" : "decisions"), \(settled) settled without you"
+        notify(title: name, body: body, subtitle: nil, reply: false, id: "round:\(due.slotKey)",
+               delivery: "banner", pingKind: "round", roundMeta: ["slot": due.slotKey, "settled": settled], now: now, calendar: calendar)
+        return state
+    }
+
+    /// slot: the round's slot ("" for one started by hand with none pending); only that slot's pending round clears.
+    func recordRound(slot: String = "", n: Int, settled: Int, answered: Int, secs: Double) {
+        let settledOnce = roundBannerSettled(slot: slot, settled: settled)  // a slot already logged (a second window, Start next) counts its settled once
+        if !slot.isEmpty {
+            if pendingRound?.slot == slot { pendingRound = nil }
+            if !recordedRoundSlots.contains(slot) { recordedRoundSlots.append(slot) }
+        }
+        if Self.suppressNotifyDiag { return }
+        let clampedSecs = (max(0.0, secs) * 10).rounded() / 10
+        Diag.event("round", ["n": max(0, n), "settled": settledOnce, "answered": max(0, answered), "secs": clampedSecs])
+    }
+
     /// Why a banner for `pk` wouldn't show now (delivery policy, Quiet, away hours), nil if it would. `away: false` skips the away check.
     private func bannerSuppression(_ pk: String, delivery: String, away: Bool = true) -> String? {
         if delivery != "banner" { return "policy_\(delivery)" }
@@ -2196,7 +2492,7 @@ final class Core: ObservableObject {
 
     private func post(_ b: HeldBanner) {
         notify(title: b.title, body: b.body, subtitle: b.subtitle, reply: b.reply, id: b.id, questionID: b.questionID, freeform: b.freeform,
-               pane: b.pane, pingKind: b.pingKind, ts: b.ts, bypassAway: true)
+               pane: b.pane, pingKind: b.pingKind, ts: b.ts, budget: b.budget, bypassAway: true)
     }
 
     /// Presents what away hours held once each item is due (AwayHours.isDue): one question as the banner it would have been,
@@ -2230,9 +2526,10 @@ final class Core: ObservableObject {
             if let b = byQuestion[q.id] { post(b) } else {  // held before a restart: rebuilt from the question
                 let pk = q.kind ?? Self.normalizePingKind(nil, key: q.key)
                 let title = q.ping ? name : pk == "check-in" ? "\(name): what to work on next" : pk == "watch" ? "\(name) asks" : name
+                let budget = q.inQueue && q.budgetExempt != true && (q.ping || pk == "check-in" || pk == "watch")  // as ping() and a Chief turn spend it
                 notify(title: title,
                        body: q.ping ? q.text : String(q.text.prefix(240)), subtitle: nil, id: bannerKey(for: q), questionID: q.id,
-                       freeform: !q.ping, pingKind: pk, ts: q.ts, bypassAway: true)
+                       freeform: !q.ping, pingKind: pk, ts: q.ts, budget: budget, bypassAway: true)
             }
         } else if due.count > 1 {
             let lines = due.prefix(2).map { $0.text.split(whereSeparator: \.isNewline).first.map { String($0.prefix(90)) } ?? "" }
@@ -2249,6 +2546,7 @@ final class Core: ObservableObject {
     var lastBanner: [String: Any]?  // --uitest only: the last banner's userInfo
     func notify(title: String, body: String, subtitle: String?, reply: Bool = true, id: String? = nil, questionID: UUID? = nil, freeform: Bool = false,
                 pane: [String: Any]? = nil, delivery: String = "banner", pingKind: String = "other", suppressWhy: String? = nil, ts: Date = Date(),
+                budget: Bool = false, roundMeta: [String: Any]? = nil, now: Date = Date(), calendar: Calendar = .current,
                 openQueue: Bool = false, bypassAway: Bool = false) {  // pane: a Basement ping's {wid, pane, ws}, so a click opens that pane, not the inbox
         if Self.suppressNotifyDiag { return }  // a dev copy or --selftest doesn't repeat Greenlight's banners or log them
         let pk = Self.normalizePingKind(pingKind)
@@ -2259,18 +2557,29 @@ final class Core: ObservableObject {
         if let why = asked ?? bannerSuppression(pk, delivery: policy, away: !bypassAway) {
             if asked == nil && why == "away" {  // held for the morning (flushAwayHeld), as it would have been posted
                 holdForAway(HeldBanner(questionID: questionID, heldAt: awayClock(), title: title, body: body, subtitle: subtitle, reply: reply, id: bid,
-                                       freeform: freeform, pane: pane, pingKind: pk, ts: ts))
+                                       freeform: freeform, pane: pane, pingKind: pk, ts: ts, budget: budget))
             }
             logNotify(pingKind: pk, shown: false, why: why, reply: canReply)
             return
         }
         heldBanners.removeAll { $0.id == bid }  // a newer banner under this id: a held one is stale
         let didReplace = id.map { activeBannerIDs.contains($0) } == true
+        let budgetApplies = budget && !didReplace && !alwaysInterruptSet.contains(pk) && bannerBudget >= 0  // budget: a decision ping, which waits for the next round
+        if budgetApplies {
+            let day = Self.localDayKey(now, calendar: calendar)
+            let used = bannerBudgetUsed(on: now, calendar: calendar)
+            if used >= bannerBudget {
+                logNotify(pingKind: pk, shown: false, why: "budget", reply: canReply)
+                return
+            }
+            setBannerBudgetUsed(used + 1, day: day)
+        }
         if let id { activeBannerIDs.insert(id) }
         var info: [String: Any] = ["text": body, "bannerID": bid, "openID": UUID().uuidString, "pingKind": pk, "pingTs": ts.timeIntervalSince1970]
         if let questionID { info["questionID"] = questionID.uuidString }
         if freeform { info["freeform"] = true }
         if let pane { info["pane"] = pane }
+        if let roundMeta { info["round"] = roundMeta }
         if openQueue { info["openQueue"] = true }
         if uitest || unittest { lastBanner = info }  // the banner it would post: uitest clicks it through App.bannerClicked; unittest inspects it
         logNotify(pingKind: pk, shown: true, why: didReplace ? "replaced" : "shown", reply: canReply)

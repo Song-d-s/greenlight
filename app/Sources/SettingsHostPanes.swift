@@ -101,6 +101,38 @@ extension SettingsView {
     }
     @ViewBuilder var autonomyPane: some View {
         note("Greenlight learns from past answers and asks when it’s unsure.")
+        box("The Desk", aside: "Between rounds, desk pings collect quietly and ones that settle on their own are counted in the round banner. Past the daily budget, non-exempt banner pings wait for the next round.") {
+            row("Round times", "Local 24-hour times (HH:MM, comma-separated). Empty turns off scheduled rounds.") {
+                VStack(alignment: .leading, spacing: DS.Space.s4) {
+                    TextField("08:30, 12:30, 16:30, 00:30", text: $c.roundTimesDraft)
+                        .textFieldStyle(DSField(invalid: c.roundTimesError != nil)).font(sys(size: DS.TypeRole.label.size, design: .monospaced)).frame(width: 220)
+                        .accessibilityLabel("Round times")
+                        .accessibilityValue(c.roundTimesError.map { "\(c.roundTimesDraft). Invalid: \($0)" } ?? c.roundTimesDraft)
+                        .onSubmit(c.commitRoundTimes)
+                    if let err = c.roundTimesError {  // §10.4 Invalid: a caption under the field in status.crashed.fg, the words carrying it
+                        Text(err).font(ds(DS.TypeRole.caption)).foregroundColor(Color(DS.Palette.statusCrashedFg, dark: isDark))
+                            .frame(width: 220, alignment: .leading).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            row("Daily banner budget", "Banners allowed per day outside rounds before pings wait for the next round.") {
+                Picker("Daily banner budget", selection: $c.bannerBudget) {
+                    Text("Rounds only (0)").tag(0)
+                    Text("1 / day").tag(1)
+                    Text("2 / day").tag(2)
+                    Text("3 / day").tag(3)
+                    Text("5 / day").tag(5)
+                    Text("10 / day").tag(10)
+                    Text("Unlimited").tag(-1)
+                }.labelsHidden().fixedSize()
+            }
+            row("Always interrupt", "Ping kinds exempt from the daily banner budget (comma-separated).") {
+                TextField("ci-outage, forge-outage, automation-failed", text: $c.alwaysInterruptDraft)
+                    .textFieldStyle(DSField()).font(sys(size: DS.TypeRole.label.size, design: .monospaced)).frame(width: 220)
+                    .accessibilityLabel("Always interrupt kinds")
+                    .onSubmit(c.commitAlwaysInterrupt)
+            }
+        }.onAppear(perform: c.syncDeskDrafts).onDisappear { c.commitRoundTimes(); c.commitAlwaysInterrupt() }
         Group {
             if let r = c.autonomy {
                 ForEach(r.candidates, id: \.kind) { cand in
