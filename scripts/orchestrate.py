@@ -1341,12 +1341,16 @@ def _review_paused(r):
 
 
 def _review_question_delivered(hold):
+    records = ws_state.decision_records()
+    ans = fork_answer(hold, records) or {}
+    if ans.get("answer_via") == "auto" and ans.get("id") != hold.get("consumed"):
+        return True  # Full send answered it itself: its carried-out answer stands in for the user's, even once its key was let go
     if hold["ping_key"] not in greenlight.pinged():
         return False
     if not hold.get("consumed"):
         return True
     # A retry reuses the old ping key. Only the replacement decision reaching the outbox proves delivery.
-    question = fork_record(hold, ws_state.decision_records()) or {}
+    question = fork_record(hold, records) or {}
     rid = question.get("id")
     return rid and rid != hold["consumed"] and any(e.get("record") == rid for e in greenlight.outbox_events())
 
@@ -1354,12 +1358,18 @@ def _review_question_delivered(hold):
 def _hold_answer(ans, hold, r):
     """Classify a re-review hold answer: 'release', 'wait', 'paused', or None (ignored/unexecuted).
     Releases on the native retry option (choice 0) or a completed inbox action (asks.OWN with did in done/over); waits while
-    Full send still has asks.run_answers to run it, or releases if the workspace left Full send with steward still on."""
-    if not ans or ans.get("answer_via") == "auto" or (ans.get("id") or ans["answered"]) == hold.get("consumed"):
+    Full send still has asks.run_answers to run it, or releases if the workspace left Full send with steward still on.
+    An answer Full send gave itself counts only as an acting one (asks.ACTING): never a pause, nor a release before it ran, unless
+    the workspace left Full send first (then it never runs: the re-review runs again and its next question is yours)."""
+    if not ans or (ans.get("id") or ans["answered"]) == hold.get("consumed"):
         return None
     did = ans.get("did")
     if did and did not in ("done", "over"):
         return None
+    if ans.get("answer_via") == "auto":
+        if (asks.chosen(ans) or {}).get("id") not in asks.ACTING:
+            return None
+        return "wait" if not did and fullsend.is_member(r) else "release"
     if ans.get("choice") is not None:
         return "release" if ans["choice"] == 0 else "paused"
     if (asks.chosen(ans) or {}).get("id") in asks.OWN:
@@ -1376,7 +1386,9 @@ def _review_plan(r, card, sha, target, records):
     hold = card.get("rereview_hold") or {}
     if (hold.get("sha"), hold.get("target")) != (sha, target):
         return action
-    ans = fork_answer(hold, ws_state.decision_records() if records is None else records)
+    records = ws_state.decision_records() if records is None else records
+    hold = _with_auto_id(hold, records)
+    ans = fork_answer(hold, records)
     verdict = _hold_answer(ans, hold, r)
     if verdict == "wait":
         return {"do": "skip", "why": "diff re-review waits for the chosen action to run"}
@@ -1545,8 +1557,7 @@ def _rereview_fail_closed(r, name, sha, target, summary, reason):
         previous = c.get("rereview_hold") or {}
         if previous.get("ping_key") == ping_key and not r.get("_retry_review"):
             hold["ts"] = previous["ts"]  # an answer during the automatic retry still applies
-            if previous.get("consumed"):
-                hold["consumed"] = previous["consumed"]
+            hold |= {f: previous[f] for f in ("consumed", "auto_id") if previous.get(f)}
         if r.get("_retry_review"):
             hold["consumed"] = r["_retry_review"]
         c.update(steward_head=sha, steward_pending_rereview_sha=sha, rereview_hold=hold | {"delivering": True})
@@ -1555,10 +1566,13 @@ def _rereview_fail_closed(r, name, sha, target, summary, reason):
         ws_state.save(c)
     if r.get("_retry_review") or not _review_question_delivered(hold):
         url = mr.get("web_url") or ""
+        # Full send may give an acting answer (asks.ACTING) itself; the retry, "accept" and overrides stay yours (asks.compose)
         sent = greenlight.ping(f"{name}: {reason.lower()} at {sha[:8]} ({hold['summary']}). {url}\nOptions: retry on next tick | leave it",
-                               key=ping_key, ws=[r["id"]], kind="agent-stuck", ask=True, never_auto=True)
+                               key=ping_key, ws=[r["id"]], kind="agent-stuck", ask=True)
         if not sent:
             return [f"left {name}: diff re-review failed closed, retry question could not be delivered"]
+        if aid := _auto_answer_id(sent.get("asked")):
+            hold["auto_id"] = aid  # its Undo re-asks under @undo:<aid>: fork_record reads that answer too
     with ws_state.lock():
         c = ws_state.load(key)
         if _review_assignment_matches(r, c):
@@ -1568,6 +1582,24 @@ def _rereview_fail_closed(r, name, sha, target, summary, reason):
         fullsend.wake(r, hold["retry_at"])
     log({"ws": name, "mr": ref, "did": "rereview held", "ok": False})
     return [f"left {name}: {reason.lower()} (fail-closed): {hold['summary']}"]
+
+
+def _with_auto_id(hold, records):
+    """The hold with its auto answer's audit id, found again from its record if a crash came between asking and saving it."""
+    if hold.get("auto_id") or not hold.get("ping_key"):
+        return hold
+    rec = fork_record(hold, records) or {}
+    aid = _auto_answer_id(rec.get("id")) if rec.get("answer_via") == "auto" else None
+    return hold | {"auto_id": aid} if aid else hold
+
+
+def _auto_answer_id(rid):
+    """The autonomy audit id of the answer Full send gave itself on record rid, or None."""
+    if not rid:
+        return None
+    import autonomy  # noqa: PLC0415
+    return next((a["id"] for a in reversed(autonomy.audit_log())
+                 if a.get("act") == "auto" and a.get("record") == rid and not a.get("cancelled")), None)
 
 
 def _repair_row(r):
