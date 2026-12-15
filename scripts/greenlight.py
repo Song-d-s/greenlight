@@ -4995,17 +4995,44 @@ def _log_full_send_call(fs, prop, kind, audit_id):
         print(f"full send log: {e}", file=sys.stderr)
 
 
+_KNOWN_PING_KINDS = frozenset(
+    diag.STEPS
+    | {s.replace("_", "-") for s in diag.STEPS}
+    | {"agent-stuck", "agent-stalled", "agent-waiting", "asked", "audit-blocked", "auth-outage", "automation-failed",
+       "bughunt-summary", "check-in", "ci-outage", "cleanup", "delete-workspace", "forge-outage", "keep-draft",
+       "merge-held", "milestone", "proactive", "rereview", "review-request", "review-verdict", "signoff", "trust", "trust-prompt", "watch",
+       "custom", "other"}
+)
+
+
+def _outbox_kind(kind, key, decision_ws, text, decisions_mod, resolved=None):
+    """The outbox's `ping_kind`: a privacy-safe token the app logs in the diag trail (never a custom lifecycle step or workspace name).
+    The outbox's own `kind` stays the raw kind delivery policy keys on (#636). resolved: kind_of()'s answer when the caller has it."""
+    if kind:
+        s = decisions_mod.slug(kind)
+        return s if s in _KNOWN_PING_KINDS else "custom"
+    k = resolved or decisions_mod.kind_of(kind, key, decisions_mod.situations(decision_ws, text))
+    if key and key.startswith("@"):
+        return k if diag.token(k) else "other"
+    return k if k in _KNOWN_PING_KINDS else "custom"
+
+
+def _trail_kind(kind, decisions_mod):
+    """A caller's kind for the diag trail: a known kind's slug, else "custom" (None stays None)."""
+    return _outbox_kind(kind, None, (), "", decisions_mod) if kind else None
+
+
 def delivery_policy(kind, cfg=None):
     """Return the delivery policy ('banner', 'desk', or 'board') for a ping kind from config.json + defaults."""
     return _mod("autonomy").delivery_policy(kind, cfg=cfg, state=STATE)
 
 
-def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta=None):
+def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta):
     """Record and deliver asks.compose's question, or the answer it gives itself. An answer that is the caller's own option comes
     back as {"auto": option}, for the caller to act on; any other is carried out by asks.run_answers."""
     decisions_mod = _mod("decisions")
     ev = ({"text": q["text"], "raw": q["raw"]} | ({"key": key} if key else {}) | ({"ws": display_ws} if display_ws else {})
-          | (delivery_meta or {}))
+          | delivery_meta)
     rid = decisions_mod.asked(q["text"], "ping", key, decision_ws, kind, extra={f: q[f] for f in ("options", "shown", "acts", "raw")})
     if q["auto"] is not None:
         act = q["acts"][q["auto"]]
@@ -5034,6 +5061,7 @@ def _recover_auto(text, key, decisions_mod, autonomy_mod):
             rec_kind = a.get("kind") or r.get("kind")
             outbox({"text": text, "key": key, "ws": a.get("ws") or [],
                     "delivery": delivery_policy(rec_kind), **({"kind": rec_kind} if rec_kind else {}),
+                    "ping_kind": _outbox_kind(rec_kind, key, a.get("ws") or [], text, decisions_mod),
                     "auto": {"id": a["id"], "choice": a["choice"], "prob": a["prob"]}})
             print(f"auto: {a['choice']}  (recovered; undo: autonomy.py undo {a['id']}). Act on it now as the user's answer.")
             return {"auto": a["choice"], "id": a["id"]}
@@ -5110,10 +5138,10 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None):
     decisions_mod, autonomy_mod = _mod("decisions"), _mod("autonomy")
     if key and not ask:
         if back := _recover_auto(text, key, decisions_mod, autonomy_mod):
-            diag.event("ping", ping_kind=kind, ws_n=len(ws or ()), proactive=proactive, ask=ask, outcome="recovered")
+            diag.event("ping", ping_kind=_trail_kind(kind, decisions_mod), ws_n=len(ws or ()), proactive=proactive, ask=ask, outcome="recovered")
             return back
         if why := _asked_lately(text, key):
-            diag.event("ping", ping_kind=kind, ws_n=len(ws or ()), proactive=proactive, ask=ask, outcome="skipped")
+            diag.event("ping", ping_kind=_trail_kind(kind, decisions_mod), ws_n=len(ws or ()), proactive=proactive, ask=ask, outcome="skipped")
             print(f"skipped: {why}")
             return None
     names, raw_ws = scanned_names(), list(ws)
@@ -5124,12 +5152,13 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None):
     if proactive and not slug:
         kind = slug = "proactive"
     if (proactive or slug in autonomy_mod.PROACTIVE) and (g := _held_by_gate(slug, text, key, autonomy_mod)):
-        diag.event("ping", ping_kind=slug or kind, ws_n=len(ws or ()), proactive=proactive, ask=ask, outcome="held")
+        diag.event("ping", ping_kind=_trail_kind(slug, decisions_mod), ws_n=len(ws or ()), proactive=proactive, ask=ask, outcome="held")
         return {"held": g}
     eff_kind = slug or decisions_mod.kind_of(kind, key, decisions_mod.situations(decision_ws, text))
     policy = delivery_policy(eff_kind)
-    diag.event("ping", ping_kind=eff_kind or kind, ws_n=len(ws or ()), proactive=proactive, ask=ask, delivery=policy)
-    delivery_meta = {"delivery": policy} | ({"kind": eff_kind} if eff_kind else {})
+    ping_kind = _outbox_kind(kind, key, decision_ws, text, decisions_mod, resolved=eff_kind)
+    diag.event("ping", ping_kind=ping_kind, ws_n=len(ws or ()), proactive=proactive, ask=ask, delivery=policy)
+    delivery_meta = {"delivery": policy, "ping_kind": ping_kind} | ({"kind": eff_kind} if eff_kind else {})
     if q and (ask or not slug):
         return _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta)
     fs = _full_send_of(decision_ws, generation=True) if slug and not ask else None
