@@ -262,16 +262,18 @@ def current_mr_state(r):
     nxt = greenlight.evaluate(r, live, candidate)
     threads = (hashlib.sha1(json.dumps(sorted(greenlight.thread_line(d) for d in greenlight.unresolved(live))).encode()).hexdigest()[:12]
                if (r.get("mr") or {}).get("threads_fingerprint") is not None else None)
+    approved = live.get("approved") if (r.get("mr") or {}).get("approved") is not None else None
     return {"sha": live.get("sha"), "target_branch": live.get("target_branch"), "step": nxt["step"], "owner": nxt["owner"],
-            "action": nxt["action"], "threads_fingerprint": threads,
+            "action": nxt["action"], "threads_fingerprint": threads, "approved": approved,
             "milestone_cmd": nxt.get("cmd") if nxt["step"] == "milestone" else None}
 
 
 def scanned_mr_state(r):
     nxt = r.get("_base_next") or r["next"]
-    return {"sha": (r.get("mr") or {}).get("sha"), "target_branch": (r.get("mr") or {}).get("target_branch"),
+    mr = r.get("mr") or {}
+    return {"sha": mr.get("sha"), "target_branch": mr.get("target_branch"),
             "step": nxt["step"], "owner": nxt["owner"], "action": nxt["action"],
-            "threads_fingerprint": (r.get("mr") or {}).get("threads_fingerprint"),
+            "threads_fingerprint": mr.get("threads_fingerprint"), "approved": mr.get("approved"),
             "milestone_cmd": nxt.get("cmd") if nxt["step"] == "milestone" else None}
 
 
@@ -2329,6 +2331,30 @@ def _waiting_for_slot(recovery, why):
     return wait
 
 
+def _handoff_pane_key(r):
+    """The exhausted pane's key for a scan-driven out-of-tokens handoff, or ''."""
+    if hp := r.get("_handoff_pane"):
+        return str(hp)
+    nxt = r.get("next") or {}
+    if not (nxt.get("agent") and "out of tokens" in (nxt.get("action") or "")):
+        return ""
+    ag = r.get("agent") or {}
+    return str(ag.get("pane_key") or ag.get("terminal") or "")
+
+
+def _emit_quota_handoff(r, name, to_agent, outcome, *, reason="rate_limit", model=None):
+    """Record a privacy-safe diag event for a quota handoff attempt or outcome."""
+    nxt = r.get("next") or {}
+    m = greenlight.OUT_OF_TOKENS_RE.search(nxt.get("action") or "")
+    from_raw = nxt.get("quota_agent") or (m[1] if m else None) or (r.get("agent") or {}).get("type")
+    from_h = harness.canonical(from_raw) or "unknown"
+    to_h = harness.canonical(to_agent) if to_agent else "none"
+    diag.event("guard", guard="quota", did="handoff", reason=reason, harness=from_h, to=to_h,
+               outcome=outcome, role=dispatch_role(r),
+               **({"model": guardrails.model_token(model)} if model else {}),
+               ws_h=diag.h(name), **guardrails.step_fields(nxt.get("step")))
+
+
 def _plan_agent(r, card, nxt, n, limit, limit_why, judge, records, generation):
     """Plan an agent-owned step: CI superseding, pending launch, settling, fleet cap, or fork."""
     s, why = sig(r), fork(r, card)
@@ -2341,6 +2367,9 @@ def _plan_agent(r, card, nxt, n, limit, limit_why, judge, records, generation):
         card = {**card, "forks": {k: v for k, v in card["forks"].items() if k != s}}
     if pending := next((d for d in card["dispatches"] if d.get("pending")), None):
         return _plan_pending_interrupted(r, card, pending), False, records
+    if (hpane := _handoff_pane_key(r)) and any(
+            d.get("sig") == s and d.get("handoff_pane") == hpane for d in card["dispatches"]):
+        return {"do": "skip", "why": "quota handoff already dispatched for this exhausted session"}, False, records
     waiting = generation and parked(r, {r["card"]: card}, records or [])
     recovery = (waiting_publish(r, card, parked_row=True) if waiting else _recover_local(r, card)) if generation else None
     if not waiting and (ci_act := ci_intel.gate(r, card)):
@@ -2470,6 +2499,15 @@ def failed_dispatches(r, card):
     return d
 
 
+def _dispatch_blocked(r, c, s, hpane):
+    """True when another pending launch, an already-recorded handoff for this pane, or a stale rereview blocks launch."""
+    if any(d.get("pending") for d in c["dispatches"]):
+        return True
+    if hpane and any(d.get("sig") == s and d.get("handoff_pane") == hpane for d in c["dispatches"]):
+        return True
+    return s.startswith("rereview@") and not _review_current(r, c)
+
+
 def record_dispatch(r, s, agent=None, verdict=None, expected=None, role=None):
     """Record a launch on the card: pending (agent None), then the agent that took it. role: "verify", "push" or
     "build" (dispatch_role, last_builder); by default from the row."""
@@ -2480,10 +2518,10 @@ def record_dispatch(r, s, agent=None, verdict=None, expected=None, role=None):
             return False
         pending = next((d for d in c["dispatches"] if d.get("sig") == s and d.get("pending") and d.get("assignment") == (expected or assignment)), None)
         if agent is None:
+            hpane = _handoff_pane_key(r)
+            if _dispatch_blocked(r, c, s, hpane):
+                return False
             mr = r.get("mr") or {}
-            if s.startswith("rereview@"):
-                if not _review_current(r, c):
-                    return False
             generation = fullsend.generation(r) if not s.startswith("rereview@") else ""
             started = int(time.time())
             if (launch := c.get("hunk_launch")) and launch["sig"] == s and launch["key"] == conflict_radar.assignment(r, generation):
@@ -2494,6 +2532,7 @@ def record_dispatch(r, s, agent=None, verdict=None, expected=None, role=None):
             c["dispatches"] = [{"ts": started, "agent": "launch pending", "step": r["next"]["step"], "sig": s,
                                 "source": "orchestrate", "sha": mr.get("sha") or "", "mr_iid": mr.get("iid"),
                                 "assignment": assignment, "pending": True, "role": role or dispatch_role(r),
+                                **({"handoff_pane": hpane} if hpane else {}),
                                 **({"generation": generation} if generation else {}), **ci_mark(r)}] + c["dispatches"]
         elif pending:
             if expected and assignment != expected:
@@ -3254,6 +3293,9 @@ def act(rows, cards, acts):
         if launch_action and a["do"] != "rereview" and (
                 hold := launch_hold(as_push_turn(r, 1) if a.get("publish") else _repair_row(r) if a.get("repair_push") else r,
                                     cards.get(r["card"]) or ws_state.load(r["card"]), exhausted=exhausted)):
+            if r["next"].get("agent") and "out of tokens" in r["next"]["action"]:
+                reason = "quota_throttle" if hold.startswith("quota throttle") else "all_capped"
+                _emit_quota_handoff(r, name, None, "quota_blocked", reason=reason)
             done.append(f"left {name}: {hold}")
             continue
         if launch_action and request:
@@ -3465,7 +3507,16 @@ def _dispatch_handoff(r, a, card, v):
         return None, f"An earlier attempt didn't move the step ({a['why']}): read the failed approaches below and try something else."
     if "out of tokens" in r["next"]["action"]:
         prev = (r.get("agent") or {}).get("type") or "the last agent"
-        return None, f"You take over from {prev}, which ran out of tokens mid-task. The card below has its last message as the hypothesis."
+        role = dispatch_role(r)
+        step = r["next"].get("step") or "task"
+        reply = ((r.get("agent") or {}).get("user_reply") or "").strip()
+        parts = [f"You take over from {prev}, which ran out of tokens mid-task (role: {role}, step: {step})."]
+        if reply:
+            end = "" if reply[-1] in ".!?" else "."
+            parts.append(f"Latest user reply already supplied: {reply}{end}")
+        parts.append("Continue from the progress on the card below without repeating completed work. "
+                     "The card below has its last message as the hypothesis.")
+        return None, " ".join(parts)
     return None, ""
 
 
@@ -3852,6 +3903,8 @@ def _record_dispatch_success(r, name, a, key, ref, agent, v, assignment, gate, t
             model=model, effort=LAST_LAUNCH.get("effort"), subscription=sub, role=dispatch_role(r),
             handoff_from=handoff_from, routed=routed,
         )
+        if handoff_from or r["next"].get("quota_agent"):
+            _emit_quota_handoff(r, name, agent, "dispatched", model=model)
         note_suffix = f" ({trust_status})" if trust_status else ""
         greenlight.note(name, f"{ref} {r['next']['step']}: {action[:160]} → dispatched {agent} with its state card{note_suffix} (orchestrator)")
     except Exception as e:
@@ -3917,6 +3970,7 @@ def _preflight_dispatch(r, name, v, snapshot, rate_limit_handoff):
 def _act_dispatch_or_fork(r, name, a, key, ref, cards, snapshot, peers):
     v = a.get("verdict")
     rate_limit_handoff = bool(r["next"].get("agent") and "out of tokens" in r["next"]["action"])
+    handoff_pane = _handoff_pane_key(r) if rate_limit_handoff else ""
     if v and v.get("done"):
         said = "you left it" if v.get("provider") == "user" or a.get("left") else "waiting on your answer"
         return [f"left {name}: {said} ({a.get('why')})"] if v.get("choice") == FORK[-1] else []
@@ -3926,6 +3980,8 @@ def _act_dispatch_or_fork(r, name, a, key, ref, cards, snapshot, peers):
         r = {**r, "_publish_reply": True}  # applies at preflight and again immediately before launch
     live, current, err_out = _preflight_dispatch(r, name, v, snapshot, rate_limit_handoff)
     if err_out:
+        if rate_limit_handoff:
+            _emit_quota_handoff(r, name, r["next"].get("agent"), "stale_skipped")
         return err_out
     if v:
         expected = ws_state.fork_token(cards[key]) if key in cards else None
@@ -3957,12 +4013,16 @@ def _act_dispatch_or_fork(r, name, a, key, ref, cards, snapshot, peers):
             field = "_publish_head" if a.get("fast_forward") else "_publish_rebase"
             r = {**as_push_turn(r, 1), field: a["publish"]}
         r["_publish_from"] = before
+        if handoff_pane:
+            r["_handoff_pane"] = handoff_pane
         return _launch_and_record_dispatch(r, name, a, key, ref, card, first, handoff, v, rate_limit_handoff, None, [], supersede_peers, peers)
     if a.get("generation") and _conflict_turn(r) and fullsend.relation(r) not in ("synchronized", "behind"):
         return [f"left {name}: local work changed before conflict recovery"]
     r, gate, tryout_failed, early = _prepare_verified_turn(r, name, key, ref, v)
     if early:
         return early
+    if handoff_pane:
+        r = {**r, "_handoff_pane": handoff_pane}
     return _launch_and_record_dispatch(r, name, a, key, ref, card, first, handoff, v, rate_limit_handoff, gate, tryout_failed, supersede_peers, peers)
 
 
@@ -3998,12 +4058,20 @@ def _launch_and_record_dispatch(r, name, a, key, ref, card, first, handoff, v, r
         return hold
     assignment = record_dispatch(r, a["sig"], expected=ws_state.situation_token(card))
     if assignment is False:
+        if rate_limit_handoff:
+            _emit_quota_handoff(r, name, r["next"].get("agent"), "duplicate_skipped")
         return [f"left {name}: card assignment changed before launch"]
     exhausted = exhausted_of(r) if rate_limit_handoff else set()
     launch_row = r | {"_retry_verdict": v} if v and v.get("ping_key") else r
     agent, err = dispatch(launch_row, card, first, handoff, assignment, exhausted, peers)
     if agent:
         return _record_dispatch_success(r, name, a, key, ref, agent, v, assignment, gate, tryout_failed, supersede_peers)
+    if rate_limit_handoff:
+        throttled = "quota throttle" in err
+        blocked = throttled or "out of quota" in err or "usage limit" in err
+        _emit_quota_handoff(r, name, None if blocked else r["next"].get("agent"),
+                            "quota_blocked" if blocked else "failed",
+                            reason="quota_throttle" if throttled else "all_capped" if blocked else "rate_limit")
     if _launch_rejected(err):
         clear_pending(r, a["sig"], assignment)
     else:
