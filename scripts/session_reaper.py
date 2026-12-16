@@ -55,7 +55,7 @@ VERSION_CMD_RE = re.compile(r"^\d+\.\d+\.\d+\Z")
 SS_PID_RE = re.compile(r"pid=(\d+)")
 DEFAULT_THRESHOLDS = {"superseded_minutes": 15.0, "idle_minutes": 240.0, "orphan_minutes": 15.0}
 TRANSCRIPTS = ("claude", "codex", "agy")
-IDLE_HELPER_COMMS = frozenset({"codex-code-mode"})
+IDLE_HELPER_COMMS = frozenset({"codex-code-mode", "codex-code-mode-host", "node_repl"})
 MCP_LAUNCHERS = frozenset({"node", "bun", "deno", "python", "python3", "npx", "bunx", "uvx", "uv", "env"})
 MCP_LAUNCHER_VAL_FLAGS = frozenset({"-r", "--require", "--import", "--loader", "-p", "--package", "--from", "-C", "--directory"})
 MCP_LAUNCHER_SUBS = frozenset({"run", "x", "exec"})
@@ -776,6 +776,7 @@ def screen_safe_to_close(
     kind: str | None,
     *,
     allow_shell: bool = False,
+    stale_bypass: bool = False,
 ) -> tuple[bool, str]:
     """Capture `handle` freshly and verify the pane is genuinely idle (never working, waiting, or holding a draft)."""
     try:
@@ -785,14 +786,18 @@ def screen_safe_to_close(
     screen_lines = [ade_common.screen_line(x) for x in raw_lines]
     plain_lines = [ade_common.plain(x) for x in raw_lines]
     no_ghost_lines = [ade_common.plain(x, ghost=False) for x in raw_lines]
-    if ade_common.prompt_ask(plain_lines):
-        return False, "waiting on prompt"
     if ade_common.draft(no_ghost_lines) or (kind == "opencode" and _has_opencode_draft(no_ghost_lines)):
         return False, "unsent draft"
     if _screen_has_background_task(plain_lines):
         return False, "background task or spinner on screen"
     if not kind:
         return (True, "") if allow_shell else (False, "not an agent pane")
+    if stale_bypass:
+        if ade_common.screen_state(screen_lines, _ask_checked=True).get("state") == "working":
+            return False, "screen state is working"
+        return True, ""
+    if ade_common.prompt_ask(plain_lines):
+        return False, "waiting on prompt"
     nonblank = [x for x in screen_lines if x.strip()]
     if ade_basement.state(title, nonblank, kind, _ask_checked=True) != "done":
         return False, "agent state not done"
@@ -1164,20 +1169,26 @@ def evaluate_pane(
     if skip_why or category is None or threshold is None:
         return {**base, "reason": skip_why}
 
+    orphan = category == "orphan"
+    can_bypass = category in ("orphan", "superseded")
     osc_st, _, _ = ade_basement._osc_status_for(
         pane["session"], osc_states, cmd="" if kind else pane.get("cmd", ""), detected_agent=kind
     )
-    if osc_st in ("working", "waiting"):
+    if osc_st == "working" or (not can_bypass and osc_st == "waiting"):
         return {**base, "reason": f"OSC status is {osc_st}"}
 
     idle_mins, age_err = _idle_age_minutes(pane, kind, owner, category, now_ms, log_dir=log_dir, summary=log_summary)
     if idle_mins is None:
         return {**base, "reason": age_err}
     base["idle_mins"] = round(idle_mins, 1)
+    stale_mins = float(cfg.get("idle_minutes") or DEFAULT_THRESHOLDS["idle_minutes"])
+    stale_bypass = can_bypass and idle_mins >= stale_mins
+    if can_bypass and not stale_bypass and osc_st == "waiting":
+        return {**base, "reason": f"OSC status is {osc_st}"}
+
     if idle_mins < threshold:
         return {**base, "reason": f"idle {idle_mins:.0f}m < {threshold:.0f}m ({category})"}
 
-    orphan = category == "orphan"
     if not orphan and (why := _workspace_blocks(owner, pane, last_rows, open_pings, superseded)):
         return {**base, "reason": why}
 
@@ -1186,7 +1197,7 @@ def evaluate_pane(
         return {**base, "reason": bg_why}
 
     ok_screen, screen_why = screen_safe_to_close(
-        pane["handle"], pane["title"], kind, allow_shell=orphan and not kind
+        pane["handle"], pane["title"], kind, allow_shell=orphan and not kind, stale_bypass=stale_bypass
     )
     if not ok_screen:
         return {**base, "reason": screen_why}
@@ -1340,9 +1351,10 @@ def _activity_advanced(
         return f"{err} (recheck)"
     if scan_now_ms is None:
         return None
-    if (summary["vis_ts"] is not None and summary["vis_ts"] > scan_now_ms) or (
-        summary["non_ka_ts"] is not None and summary["non_ka_ts"] > scan_now_ms
-    ):
+    if summary["vis_ts"] is not None:
+        if summary["vis_ts"] > scan_now_ms:
+            return "new visible output appeared since scan"
+    elif summary["non_ka_ts"] is not None and summary["non_ka_ts"] > scan_now_ms:
         return "new visible output appeared since scan"
     if not summary["has_log"] and live.get("at") and live["at"] * 1000 > scan_now_ms:
         return "terminal activity appeared since scan"
@@ -1392,7 +1404,13 @@ def _check_pane_basics(live: dict[str, Any] | None, row: dict[str, Any]) -> str 
     return None
 
 
-def _toctou_recheck(row: dict[str, Any], *, log_dir: Path | None = None, scan_now_ms: float | None = None) -> str | None:
+def _toctou_recheck(
+    row: dict[str, Any],
+    *,
+    log_dir: Path | None = None,
+    scan_now_ms: float | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> str | None:
     """Run slow safety rechecks, then a final fast `tmux display-message` check immediately before kill-session."""
     live_panes = list_panes()
     live = next((p for p in live_panes if p["session"] == row["session"]), None)
@@ -1414,16 +1432,20 @@ def _toctou_recheck(row: dict[str, Any], *, log_dir: Path | None = None, scan_no
     if adv := _activity_advanced(row, live, log_dir, scan_now_ms):
         return adv
 
+    orphan = row.get("category") == "orphan"
+    conf = opts() if cfg is None else cfg
+    stale_mins = float(conf.get("idle_minutes") or DEFAULT_THRESHOLDS["idle_minutes"])
+    stale_bypass = row.get("category") in ("orphan", "superseded") and (row.get("idle_mins") or 0) >= stale_mins
     osc_st, _, _ = ade_basement._osc_status_for(
         live["session"], osc_states, cmd="" if row["harness"] else live.get("cmd", ""), detected_agent=row["harness"]
     )
-    if osc_st in ("working", "waiting"):
+    if osc_st == "working" or (not stale_bypass and osc_st == "waiting"):
         return f"OSC status became {osc_st} since scan"
     has_bg, bg_why = has_background_tasks(live["pid"], row["harness"], procs=procs, listeners=listening_pids(), proc_idx=proc_idx)
     if has_bg:
         return f"{bg_why} (recheck)"
     ok_screen, screen_why = screen_safe_to_close(
-        live["handle"], live["title"], row["harness"], allow_shell=row["category"] == "orphan" and not row["harness"]
+        live["handle"], live["title"], row["harness"], allow_shell=orphan and not row["harness"], stale_bypass=stale_bypass
     )
     if not ok_screen:
         return f"{screen_why} (recheck)"
@@ -1486,7 +1508,7 @@ def apply(
                     continue
                 cands += 1
                 try:
-                    if why := _toctou_recheck(r, log_dir=log_dir, scan_now_ms=scan_now):
+                    if why := _toctou_recheck(r, log_dir=log_dir, scan_now_ms=scan_now, cfg=cfg):
                         raise RuntimeError(why)
                     ade_basement.tmux("kill-session", "-t", f"={r['session']}")
                     with contextlib.suppress(Exception):
