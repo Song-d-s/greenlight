@@ -279,7 +279,7 @@ def _bar_entry(e, repo, kind, answer):
 
 def bar(row, kind, answer):
     """How sure the writer must be before `answer` (an answer id) is given for you: the first matching autonomy.json `written_bar`
-    entry's min for an answer that sends an agent, else SURE. kind: resolved and slugged, as compose makes it."""
+    entry's min for an answer that sends an agent (infinity for a min of 1.0: never), else SURE. kind: resolved and slugged, as compose makes it."""
     import autonomy  # noqa: PLC0415
     if answer not in ACTING:
         return SURE
@@ -288,12 +288,15 @@ def bar(row, kind, answer):
     except AttributeError:  # a hand-edited autonomy.json that isn't an object: no bar of its own
         return SURE
     hit = next((e for e in entries if _bar_entry(e, row.get("project"), kind, answer)), None) if isinstance(entries, list) else None
-    return float(hit["min"]) if hit else SURE
+    if not hit:
+        return SURE
+    return float(hit["min"]) if hit["min"] < 1 else float("inf")  # 1.0: ask me always, even a writer that says it's certain
 
 
 def compose(text, key, ws, kind, ask, auto_ok=False):
     """The question to send instead of `text` about one Full send workspace, or None to send it as it is: {text, options, shown,
-    acts, raw, auto, written, confidence, kind}. written: by the model; confidence: its writer's (0 for the plain form); kind: the one its bar saw. auto: the index of the answer Greenlight gives itself (the model is sure and it hasn't already), or None."""
+    acts, raw, auto, written, confidence, sure, kind}. written: by the model; confidence: its writer's (0 for the plain form); sure: that
+    confidence when the writer's own pick leads the answers, else None; kind: the one its bar saw. auto: the index of the answer Greenlight gives itself (the model is sure and it hasn't already), or None."""
     import ws_state  # noqa: PLC0415
     ids = {*ws, key}
     row = next((r for r in decisions.rows() if r.get("id") in ids or r.get("name") in ids), None)
@@ -305,12 +308,14 @@ def compose(text, key, ws, kind, ask, auto_ok=False):
     written = _ask_model(f, acts, key, raw, (row.get("mr") or {}).get("sha"))
     q = written or _plain(row, f, raw, acts)
     answers, conf = q["answers"], q["confidence"]  # the writer's own, before an override that leads takes its claim away
+    led = bool(written) and bool(q.get("first_kept"))  # its own pick still leads: what Settings' evidence credits its confidence to
     if not q.get("first_kept"):  # its recommendation was filtered out (or cached before this mark): its confidence and because were about that one
         q = q | {"because": "", "confidence": 0.0}
     if answers and overrides(answers[0], raw):
         # stable: the first that isn't leads, with no claim that it's best; leaving it only when nothing else is left
         answers = sorted(answers, key=lambda a: 2 if overrides(a, raw) else a["id"] == "leave" or bool(re.match("leave|keep", a["label"], re.I)))
         q = q | {"because": "", "confidence": 0.0}
+        led = False
     q = q | {"answers": answers}
     body, first, auto = _text(row, f, q), answers[0] if answers else None, None
     # what the record calls it: from the key or the step when none is given (stage keys like ci_green, slugged as entries' kinds are)
@@ -322,7 +327,7 @@ def compose(text, key, ws, kind, ask, auto_ok=False):
             auto = 0
     shown = [a["label"] for a in answers]
     return {"text": body + (f"\nOptions: {' | '.join(shown)}" if shown else ""), "options": native, "shown": shown, "acts": answers, "raw": text, "auto": auto,
-            "written": bool(written), "confidence": conf, "kind": kind_r}
+            "written": bool(written), "confidence": conf, "sure": conf if led else None, "kind": kind_r}
 
 
 def write_for(name):
