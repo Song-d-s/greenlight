@@ -435,6 +435,72 @@ def _settle_reworded(row, tick, answer, *, picked, **extra):
         assert recs[-1]["choice"] is None and recs[-1]["picked"] == picked
 
 
+def test_pending_check_keeps_live_review_question(pending_repair):
+    row, prompts, audits, tick = pending_repair
+    assert "dispatched" in tick()[0]
+    assert "fail-closed" in tick()[0]
+    original = row.copy()
+    question = decisions.load()[-1]
+    row["next"] = {"step": "no_conflicts", "owner": "ci", "action": "Checking conflicts"}
+    assert "preserving" in tick()[0]
+    row.clear()
+    row.update(original)  # the next scan supplies a fresh row
+    assert "awaits" in tick()[0]
+    with decisions.book() as recs:
+        assert len(recs) == 1 and recs[0]["id"] == question["id"] and decisions.is_open(recs[0])
+        decisions.settle(recs[0], "leave it", "inbox")
+    assert "paused" in tick()[0]
+    assert len(prompts) == 1
+
+
+def test_new_hold_reasks_after_same_second_answer(pending_repair, monkeypatch):
+    row, _, _, tick = pending_repair
+    now = int(time.time())
+    monkeypatch.setattr(time, "time", lambda: now)
+    _settle_reworded(row, tick, REWORDED[0]["label"], picked=0, did="done")
+    old = decisions.load()[-1]
+    card = ws_state.load(row["card"])
+    card.pop("rereview_hold")
+    ws_state.save(card)
+    assert "fail-closed" in tick()[0]
+    hold = ws_state.load(row["card"])["rereview_hold"]
+    assert hold["ts"] == old["answered"] and hold["consumed"] == old["id"]
+    assert len(decisions.load()) == 2 and decisions.is_open(decisions.load()[-1])
+    assert "awaits" in tick()[0]
+
+
+def test_new_hold_does_not_wait_forever_on_an_older_answer(pending_repair, monkeypatch):
+    row, prompts, audits, tick = pending_repair
+    _settle_reworded(row, tick, REWORDED[0]["label"], picked=0, did="done")
+    # An earlier version saved a second hold on the same head with only the first question in the inbox.
+    card = ws_state.load(row["card"])
+    hold = card["rereview_hold"]
+    now = decisions.load()[-1]["answered"] + 60
+    monkeypatch.setattr(time, "time", lambda: now)
+    hold["ts"] = now
+    hold.pop("summary", None)  # Older cards may have only the hold and question key.
+    ws_state.save(card)
+    assert not orchestrate._review_question_delivered(hold)
+    count = len(audits)
+    with monkeypatch.context() as mp:
+        mp.setattr(greenlight, "ping", lambda *a, **kw: None)
+        assert "could not be delivered" in tick()[0]
+    cards, _ = orchestrate.phase_cards([row])
+    plan = orchestrate.plan_tick([row], cards)
+    assert "asked" in tick()[0]
+    assert orchestrate._review_question_delivered(hold)
+    with monkeypatch.context() as mp:
+        mp.setattr(greenlight, "ping", lambda *a, **kw: pytest.fail("stale plan re-asked"))
+        orchestrate.act([row], cards, plan)
+    assert "awaits" in tick()[0]
+    with decisions.book() as recs:
+        assert len(recs) == 2 and decisions.is_open(recs[-1])
+        decisions.settle(recs[-1], "leave it", "inbox")
+    assert "paused" in tick()[0]
+    assert len(audits) == count and len(prompts) == 1
+    assert ws_state.load(row["card"])["steward_reviewed_sha"] == "previous"
+
+
 @pytest.mark.parametrize("after_again", [False, True])
 def test_reworded_hold_acting_pick_waits_for_run_then_releases(pending_repair, monkeypatch, after_again):
     """Issue 629: picking a reworded agent action (choice None) waits until asks.run_answers runs it, waits while that
