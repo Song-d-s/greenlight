@@ -4251,3 +4251,212 @@ def test_a_stale_push_reply_over_a_picker_keeps_the_pickers_ping(rewritten, monk
         _tick(r)
         ping, = _open(r["id"])  # it names the wait, not the reply's push question (only quoted as what its agent said)
         assert r["next"]["owner"] == "me" and ping["kind"] == "agent-waiting" and "push" not in ping["question"].split("\n")[0].lower()
+
+
+@pytest.fixture
+def rewrite_review_case(rewritten, monkeypatch, gl_home):
+    import harness
+    r, git, tick = rewritten
+    old = r["mr"]["sha"]
+    git("update-ref", "refs/remotes/origin/b7", old)
+    r["agent"].update(type="codex", state="done")
+    r["goal"] = "Squash the two fixes into one commit"
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+    reply = {"approve": True, "findings": ""}
+    calls = []
+
+    def ask(prompt, **kwargs):
+        if "range-diff" not in prompt:
+            return ""
+        assert kwargs["exclude"] == ("codex",)
+        calls.append(prompt)
+        kwargs["timing"]["harness"] = reply.get("agent", "claude")
+        return reply.get("raw") or json.dumps({k: v for k, v in reply.items() if k != "agent"})
+
+    monkeypatch.setattr(harness, "ask", ask)
+    return r, git, tick, reply, calls
+
+
+def test_rewrite_review_flags_dropped_commit(rewrite_review_case):
+    r, git, tick, reply, calls = rewrite_review_case
+    reply.update(approve=False, findings="Fix a CI flake was dropped.")
+    tick()
+    tick()
+    question, = _asks()
+    assert reply["findings"] in question["question"] and decisions.is_open(question) and not question.get("acts")
+    assert len(calls) == 1 and "Fix a CI flake" in calls[0] and "tree diff" in calls[0]
+    assert not fullsend.rebase_matches(r, git("rev-parse", "HEAD"), git("rev-parse", "origin/main"))
+
+
+def test_rewrite_review_binding_and_signature(rewrite_review_case, gl_home):
+    import rewrite_review
+    r, git, tick, reply, calls = rewrite_review_case
+    head, target = git("rev-parse", "HEAD"), git("rev-parse", "origin/main")
+    reply["agent"] = "codex"
+    assert not rewrite_review.review(r, head, target)
+    del reply["agent"]
+    tick()
+    assert len(calls) == 2 and not _asks()
+    assert tick()["publish"] == head
+    assert fullsend.rebase_matches(r, head, target)
+    assert not fullsend.rebase_matches(r, target, target)
+    assert not fullsend.rebase_matches(r, head, head)
+    assert not fullsend.rebase_matches({**r, "goal": "new goal"}, head, target)
+    assert not fullsend.rebase_matches({**r, "mr": {**r["mr"], "sha": target}}, head, target)
+    assert not fullsend.rebase_matches({**r, "agent": {"type": "claude"}}, head, target)
+    path, = (gl_home / "rewrite-reviews").glob("*.json")
+    other = {**r, "goal": "Squash the fixes for another goal"}
+    assert rewrite_review.review(other, head, target)
+    assert fullsend.rebase_matches(r, head, target) and fullsend.rebase_matches(other, head, target)
+    receipt = json.loads(path.read_text())
+    for change in ({"reviewer": "codex"}, {"reviewer": "agy"}, {"mac": "edited"}):
+        path.write_text(json.dumps({**receipt, **change}))
+        assert not fullsend.rebase_matches(r, head, target)
+    path.write_text(json.dumps(receipt))
+    (gl_home / "rewrite.key").unlink()
+    assert not fullsend.rebase_matches(r, head, target)
+
+
+@pytest.mark.parametrize("conflict", [False, True], ids=["squash", "conflict"])
+def test_reviewed_push_keeps_backup_and_lease(rewrite_review_case, monkeypatch, git_repo, conflict, gl_home):
+    import audit
+    import local_gates
+    r, git, tick, _, calls = rewrite_review_case
+    old, target = r["mr"]["sha"], git("rev-parse", "origin/main")
+    if conflict:
+        r["goal"] = "Rebase and keep both routes"
+        (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+        target = git("rev-parse", "HEAD")
+        git("update-ref", "refs/remotes/origin/main", target)
+        git("reset", "--hard", old)
+        git("rebase", target)
+        assert git("status", "--short") == "AA feature"
+        (Path(r["path"]) / "feature").write_text("two and one\n")
+        git("add", "feature")
+        git("-c", "core.editor=true", "rebase", "--continue")
+        assert git("show", "HEAD:flake") == "fix"
+    else:
+        git("reset", "--hard", target)
+        git("merge", "--squash", old)
+        git("commit", "-m", "Both fixes")
+    head = git("rev-parse", "HEAD")
+    assert not fullsend.rebase_matches(r, head, target)
+    remote = str(git_repo("remote", bare=True, commit=False))
+    git("push", remote, f"{old}:refs/heads/b7")
+    tick()
+    assert len(calls) == 1 and tick()["publish"] == head
+    monkeypatch.setattr(audit, "refresh_stale_scan", lambda *a: r)
+    monkeypatch.setattr(audit, "forge_refs", lambda *a: (old, "main", target))
+    monkeypatch.setattr(audit, "source_is_origin", lambda *a: True)
+    monkeypatch.setattr(audit, "origin_push_url", lambda *a: remote)
+    gates = {"ok": False, "untrusted": False}
+    monkeypatch.setattr(local_gates, "run", lambda *a: gates)
+    monkeypatch.setattr(local_gates, "report", lambda *a: [])
+    monkeypatch.setattr(audit, "contracts", lambda *a, **kw: {"ok": True, "failed": []})
+    backup = f"refs/heads/backup/b7-{old}"
+
+    real_push = audit.push_audited
+
+    def check_and_push(*args, **kwargs):
+        assert git("rev-parse", backup) == old
+        return real_push(*args, **kwargs)
+
+    monkeypatch.setattr(audit, "push_audited", check_and_push)
+
+    def push():
+        return audit._cmd_gate_push(r["path"], None, True, True, True)
+
+    assert push() == 3
+    gates["ok"] = True
+    git("update-ref", backup, head)
+    assert push() == 4 and git("rev-parse", backup) == head
+    git("update-ref", "-d", backup)
+    git("push", "--force", remote, f"{target}:refs/heads/b7")
+    assert push() != 0 and git("rev-parse", backup) == old
+    assert git("ls-remote", remote, "refs/heads/b7").split()[0] == target
+    git("push", "--force", remote, f"{old}:refs/heads/b7")
+    assert push() == 0
+    assert git("ls-remote", remote, "refs/heads/b7").split()[0] == head
+
+
+@pytest.mark.parametrize("runtime_limit", [None, "stderr", "stdout"])
+def test_rewrite_review_retries_after_quota_reset(rewritten, monkeypatch, gl_home, runtime_limit):
+    import harness
+    r, git, _ = rewritten
+    old = r["mr"]["sha"]
+    git("update-ref", "refs/remotes/origin/b7", old)
+    git("reset", "--hard", git("merge-base", old, "origin/main"))
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    git("merge", "--squash", old)
+    git("commit", "-m", "Squash both fixes")
+    r["agent"].update(type="codex", state="done")
+    r["goal"] = "Squash the two fixes into one commit"
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+    calls = []
+
+    def run(h, cmd, text, timeout, cwd, timing, env):
+        calls.append(h)
+        out = json.dumps({"result": '{"approve":true,"findings":""}'})
+        harness.record_timing(timing, h, out, 1)
+        if runtime_limit and len(calls) == 1:
+            if runtime_limit == "stdout":
+                return subprocess.CompletedProcess(cmd, 0, "HTTP 429 Too Many Requests", "")
+            return subprocess.CompletedProcess(cmd, 1, "", "HTTP 429 Too Many Requests")
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+
+    monkeypatch.setattr(harness, "_run_toolless", run)
+    for name in harness.H:
+        if name != "claude" or not runtime_limit:
+            harness.record_limit(name)
+    _plan_act(r)
+    assert not _asks() and calls == (["claude"] if runtime_limit else [])
+    assert not (gl_home / "rewrite-reviews").exists()
+    harness.clear_limit("claude")
+    _plan_act(r)
+    assert not _asks() and calls == ["claude"] * (2 if runtime_limit else 1)
+    assert orchestrate.plan([r], {}, judge=False)[0]["publish"] == git("rev-parse", "HEAD")
+
+
+def test_rewrite_review_identical_trees(rewrite_review_case):
+    r, git, tick, _, calls = rewrite_review_case
+    old = r["mr"]["sha"]
+    base = git("merge-base", old, "origin/main")
+    git("update-ref", "refs/remotes/origin/main", base)
+    git("reset", "--hard", base)
+    git("merge", "--squash", old)
+    git("commit", "-m", "Squash both fixes")
+    tick()
+    assert "Identical trees" in calls[0] and tick()["publish"] == git("rev-parse", "HEAD")
+
+@pytest.mark.parametrize("raw,expected", [
+    ('{"approve":false,"findings":"Dropped work","approve":true,"findings":""}', "Dropped work"),
+    ('{"approve":false,"approve":true,"findings":""}', "did not confirm"),
+    ("not JSON", "did not confirm"),
+])
+def test_rewrite_review_ambiguous_verdict_asks_owner(rewrite_review_case, raw, expected):
+    r, git, tick, reply, _ = rewrite_review_case
+    reply["raw"] = raw
+    tick()
+    question, = _asks()
+    assert expected in question["question"] and decisions.is_open(question)
+    assert not fullsend.rebase_matches(r, git("rev-parse", "HEAD"), git("rev-parse", "origin/main"))
+
+
+def test_rewrite_review_exposes_ignored_gitlink(rewrite_review_case):
+    r, git, tick, reply, calls = rewrite_review_case
+    old = r["mr"]["sha"]
+    base = git("merge-base", old, "origin/main")
+    git("update-ref", "refs/remotes/origin/main", base)
+    git("reset", "--hard", old)
+    git("update-index", "--add", "--cacheinfo", f"160000,{base},dep")
+    git("commit", "--amend", "--no-edit")
+    r["mr"]["sha"] = git("rev-parse", "HEAD")
+    git("update-ref", "refs/remotes/origin/b7", "HEAD")
+    git("reset", "--hard", old)
+    git("config", "diff.ignoreSubmodules", "all")
+    reply.update(approve=False, findings="Dropped dep")
+    tick()
+    evidence = json.loads(calls[0].splitlines()[-1])
+    assert any(marker in evidence["range-diff"] for marker in (" < ", " ! "))
+    assert f"+Subproject commit {base}" in evidence["old PR"]
+    assert f"-Subproject commit {base}" in evidence["tree diff"]
