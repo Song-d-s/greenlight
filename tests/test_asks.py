@@ -795,3 +795,1006 @@ def test_a_lost_auto_answer_is_recovered_by_the_prompt_that_earned_it(member):
     (asks.STATE / "outbox.jsonl").write_text("")  # the append after the answer was lost
     assert _ask(r, second, key=key, kind="agent-stuck") == got
     assert _ask(r, first, key=key, kind="agent-stuck") != got  # the first prompt never earned that answer
+
+
+def test_diagnostic_sections_are_read_by_the_answer_sheet():
+    import pathlib
+    import re
+    html = (pathlib.Path(__file__).resolve().parent.parent / "app" / "dashboard.html").read_text()
+    known = set(re.search(r"const ASK_PART = /\^\(([^)]*)\)", html)[1].split("|"))
+    diag_body = asks.diagnostic_ask(
+        {"id": "w1", "name": "w", "goal": "A goal", "next": {"step": "ci_green", "action": "Fix CI"}, "mr": {}},
+        {"failed_approaches": ["Retried flake"], "activity": [{"summary": "Started ci", "detail": "exit 1"}]},
+        "w: stuck\nOptions: dispatch again | leave it",
+        loop={"count": 2, "limit": 2, "step": "ci_green", "ws": "w", "worktree_id": "w1", "card": "w"},
+    )["text"]
+    paras = decisions.split_options(diag_body)[0].split("\n\n")
+    heads = {m[1] for p in paras for line in p.split("\n") if (m := re.match(r"^([A-Z][\w' ]+):", line))} - {"If you pick", "Recommended"}
+    assert heads and heads <= known, heads - known
+    assert any(p.startswith("If you pick:\n") for p in paras)
+
+
+@pytest.mark.usefixtures("signed_in_agents")
+def test_full_send_asks_compose_loop_breaker_and_diagnostic_actions(member, gl_home, monkeypatch):
+    """Issue #639 Full send path: 2 auto-dispatches across commits at the same step, then 3rd stuck becomes a diagnostic ask
+    whose options launch a fresh alternate harness, park the workspace, or route narrow/hint to Chief."""
+    import autonomy
+
+    r, say = member
+    r["next"] = {"owner": "agent", "step": "ci_green", "action": "Fix CI"}
+    r["agent"] = {"state": "done", "type": "claude"}
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+    card = ws_state.load(r["card"])
+    card["id"] = r["id"]
+    card["failed_approaches"] = ["claude edited footer CSS — snapshot still clipped", "claude reran webkit — same offset mismatch"]
+    card["activity"] = [{"ts": int(time.time()) - 120, "kind": "attempt", "step": "ci_green", "summary": "Started ci (claude via auto)", "detail": "failed", "ok": False}]
+    ws_state.save(card)
+
+    monkeypatch.setattr(autonomy, "model_choice", lambda *a, **k: None)  # isolate asks.compose auto-answer path
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex"])
+    say["out"] = _reply(confidence=0.98, answers=[{"id": "o0", "label": "dispatch again", "does": "Retries CI."}, {"id": "o1", "label": "leave it", "does": "Pauses."}])
+    q_text = "footer: stuck on CI.\nOptions: dispatch again | leave it"
+
+    # 1st stuck (sha1) -> auto, 2nd stuck (sha2) -> auto, 3rd stuck (sha3) -> loop breaker diagnostic ask
+    r1 = _ask(r, q_text, key="@stuck:footer:s1", kind="agent-stuck")
+    assert r1["auto"] == "dispatch again"
+    r["mr"]["sha"] = "bbb2222222"
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+    r2 = _ask(r, q_text, key="@stuck:footer:s2", kind="agent-stuck")
+    assert r2["auto"] == "dispatch again"
+    r["mr"]["sha"] = "ccc3333333"
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+    r3 = _ask(r, q_text, key="@stuck:footer:s3", kind="agent-stuck")
+    assert r3.get("asked") and "auto" not in r3
+    assert len(say["prompts"]) == 2  # loop breaker short-circuited without a 3rd model call
+
+    rec = decisions.load()[-1]
+    assert decisions.is_open(rec) and rec["loop_breaker"] is True
+    assert rec["shown"] == ["Try another harness or model", "Narrow the goal", "Park it", "Give a hint"]
+    assert rec["options"] == rec["shown"]
+    assert "ci_green" in rec["question"]
+    assert "claude edited footer CSS — snapshot still clipped" in rec["question"]
+    assert "Started ci (claude via auto)" in rec["question"]
+
+    # Exactly one guard diag event and one autonomy.jsonl held/loop record
+    diag_file = gl_home / "diag" / "events.jsonl"
+    guards = [json.loads(ln) for ln in diag_file.read_text().splitlines() if ln.strip() and json.loads(ln).get("guard") == "loop"]
+    assert len(guards) == 1 and guards[0]["did"] == "held" and "dropped" not in guards[0]
+    held = [e for e in autonomy.audit_log() if e.get("act") == "held" and e.get("why") == "loop"]
+    assert len(held) == 1 and held[0]["step"] == "ci_green"
+
+    # Option 2 ("Narrow the goal") and Option 4 ("Give a hint") route to Chief (not tick)
+    assert decisions.tick_answer(_msg(rec, "Narrow the goal")) is None
+    assert decisions.tick_answer(_msg(rec, "Give a hint")) is None
+
+    # Non-agent-stuck kinds (e.g. review-verdict) are NOT hijacked by the agent-stuck loop breaker
+    say["out"] = _reply(confidence=0.5)
+    _ask(r, "footer: verification failed 3/3 rounds", key="@verdict:footer:1", kind="review-verdict")
+    verdict_rec = decisions.load()[-1]
+    assert not verdict_rec.get("loop_breaker") and "Pin the footer / below" in verdict_rec["shown"]
+
+    # Option 1 ("Try another harness or model") runs via tick through dash.run_fresh, off "claude"; dash.run is untouched
+    ran = []
+    monkeypatch.setattr(dash, "run_fresh", lambda name, prompt, wid, avoid, **kw: ran.append((name, prompt, wid, avoid)) or {"ok": True})
+    monkeypatch.setattr(dash, "run", lambda *a, **k: {}["dash.run must not launch the loop breaker's fresh agent"])
+    monkeypatch.setattr(dash, "poke_streams", lambda: None)
+    sent = decisions.deliver(_msg(rec, "Try another harness or model"))
+    assert sent["did"] == "tick" and sent["agent"] is True  # the app keeps it "sent" until the agent starts, as tell's
+    assert asks.run_answers([r]) == ["footer: Try another harness or model"]
+    assert len(ran) == 1 and ran[0][2:] == (r["id"], "claude") and "snapshot still clipped" in ran[0][1]
+
+    # Human intervention resets the loop window (fresh budget until 2 more auto-stucks happen)
+    assert autonomy.loop_state("agent-stuck", ws=[r["id"]], step="ci_green", now=time.time() + 10) is None
+
+
+def test_fresh_option_rotates_off_looping_harness_even_when_scan_pick_is_third_agent(member, monkeypatch):
+    """Choosing a fresh agent on another harness launches the promised alternate even when scan_pick names a third agent."""
+    r, _ = member
+    r["next"] = {"owner": "agent", "step": "ci_green", "action": "Fix CI", "agent": "gemini"}  # a build step: no verifier rule
+    (asks.STATE / "last.json").write_text(json.dumps({"rows": [r]}))
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex", "gemini"])
+    monkeypatch.setattr(dash, "live_agents", lambda: {r["id"]: ({"worktreeId": r["id"], "displayName": r["name"], "path": r["path"], "branch": r["branch"]}, None)})
+    launched = []
+    monkeypatch.setattr(dash, "_launch_with_login", lambda launch_fn, agent, pick, **kw: launched.append((agent, pick, kw)) or (agent, {"ok": True}, "default"))
+    monkeypatch.setattr(dash, "_clear_suggest_cache", lambda *a: None)
+    res = dash.run_fresh(r["name"], "Take a fresh approach", r["id"], "claude")
+    assert res == {"ok": True, "agent": "codex"}
+    assert launched and launched[0][0] == "codex" and launched[0][1] is None and launched[0][2]["defer_agent"] == "claude"
+    assert launched[0][2]["fallback_order"] == ["codex", "gemini", "claude"]  # the looping harness only when no other starts
+    card = ws_state.load(r["card"])
+    assert (card["dispatches"][0]["agent"], card["dispatches"][0]["source"]) == ("codex", "ask")  # counts toward the loop window
+
+
+def _tripped_loop(r, gl_home):
+    """Three dispatches on ci_green in the last hour: two re-stucks, the default loop limit."""
+    r["next"] = {"owner": "agent", "step": "ci_green", "action": "Fix CI"}
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+    card = ws_state.load(r["card"])
+    card["id"] = r["id"]
+    now = int(time.time())
+    card["dispatches"] = [{"ts": now - 60 * i, "agent": "claude", "step": "ci_green", "sig": f"ci@{i}", "source": "orchestrate"}
+                          for i in range(1, 4)]
+    ws_state.save(card)
+    return card
+
+
+@pytest.mark.usefixtures("signed_in_agents")
+def test_loop_breaker_keeps_questions_with_their_own_answers(member, gl_home):
+    """An ask=True agent-stuck question with answers of its own (the local hold's Push it, dirty-ahead, the verifier hold) goes
+    out as it is on a looping step: only the stuck fork's "dispatch again" is swapped for the diagnostic ask."""
+    import autonomy
+
+    r, say = member
+    _tripped_loop(r, gl_home)
+    assert autonomy.loop_state("agent-stuck", ws=[r["id"]])  # the step has looped
+    push = "footer: Push the commits made here? The PR doesn't have them yet\nOptions: Push it | Leave it"
+    for text in (push, "footer: 2 unpushed commit(s) beside uncommitted edits\nOptions: I'll commit or revert them | leave it",
+                 "footer: Choose a verifier model different from the Full send model."):
+        assert greenlight._loop_for_ping(None, "agent-stuck", "@stuck:footer:x", [r["id"]], text, False, False, autonomy, ask=True) is None
+    fork = "footer: stuck on CI.\nOptions: dispatch again | leave it"
+    assert greenlight._loop_for_ping(None, "agent-stuck", "@stuck:footer:y", [r["id"]], fork, False, False, autonomy, ask=True)
+    assert greenlight._loop_for_ping(None, "agent-stuck", "@stuck:footer:z", [r["id"]], "footer: stuck", False, False, autonomy)
+
+    # Full send: compose leaves the hold question its own answers; the human-only stuck fork still gets the diagnostic ask
+    say["out"] = _reply(confidence=0.99, answers=[{"id": "o0", "label": "Push it", "does": "Pushes the commits."},
+                                                  {"id": "o1", "label": "Leave it", "does": "Nothing happens."}])
+    sent = _ask(r, push, key="@stuck:footer:publish@abc", kind="agent-stuck", ask=True, auto_ok=True)
+    rec = decisions.load()[-1]
+    assert not rec.get("loop_breaker") and rec["shown"] == ["Push it", "Leave it"]
+    assert sent.get("asked") and "auto" not in sent and decisions.is_open(rec)  # a sure model still doesn't answer it on a loop
+    assert not [e for e in autonomy.audit_log() if e.get("why") == "loop"]
+    _ask(r, fork, key="@stuck:footer:s9", kind="agent-stuck", ask=True)
+    assert decisions.load()[-1]["loop_breaker"] is True
+
+
+@pytest.mark.usefixtures("signed_in_agents")
+def test_loop_breaker_avoids_the_harness_behind_a_pending_launch(member):
+    """The stuck ping goes out before mark_interrupted, so the newest dispatch may still be the "launch pending" placeholder:
+    the harness to switch off is the last one that really ran."""
+    r, _ = member
+    r["next"] = {"owner": "agent", "step": "ci_green", "action": "Fix CI"}  # the step its dispatches looped on
+    card = {"dispatches": [{"ts": 3, "agent": "launch pending", "pending": True, "step": "ci_green"},
+                           {"ts": 2, "agent": "launch interrupted", "step": "ci_green"},
+                           {"ts": 1, "agent": "claude", "step": "ci_green"}]}
+    greenlight.CONFIG["agents"], old = ["claude", "codex"], greenlight.CONFIG.get("agents")
+    try:
+        assert asks._alt_agent(r, card)[:2] == ("claude", "codex")
+    finally:
+        greenlight.CONFIG["agents"] = old
+
+
+def test_fresh_option_keeps_runs_fallback_and_rebase_guards_and_logs_history(member, monkeypatch):
+    """run_fresh refuses what run refuses: a branchless worktree mid-rebase, and a fallback launch after the workspace
+    changed or its agent started; a launch it makes is in the workspace history."""
+    r, _ = member
+    r["next"] = {"owner": "agent", "step": "ci_green", "action": "Fix CI"}
+    (asks.STATE / "last.json").write_text(json.dumps({"rows": [r]}))
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex"])
+    monkeypatch.setattr(dash, "_clear_suggest_cache", lambda *a: None)
+    live = {"w": {"worktreeId": r["id"], "displayName": r["name"], "path": r["path"], "branch": r["branch"]}, "ag": None}
+    monkeypatch.setattr(dash, "live_agents", lambda: {r["id"]: (live["w"], live["ag"])})
+    calls = []
+    monkeypatch.setattr(greenlight, "orca", lambda *a: calls.append(a) or {"ok": True})
+
+    monkeypatch.setattr(fullsend, "interrupted", lambda path, wid: True)
+    live["w"] = live["w"] | {"branch": ""}
+    assert "interrupted rebase" in dash.run_fresh(r["name"], "x", r["id"], "claude")["error"]
+    live["w"] = live["w"] | {"branch": r["branch"]}
+    monkeypatch.setattr(fullsend, "interrupted", lambda path, wid: False)
+
+    def fallback(launch_fn, agent, pick, **kw):
+        live["ag"] = {"state": "working"}  # the failed first launch started an agent after all
+        launch_fn("codex", None, None, retry=retry)
+        return agent, {"ok": True}, "default"
+    monkeypatch.setattr(dash, "_launch_with_login", fallback)
+    for retry in (True, False):
+        live["ag"] = None
+        with pytest.raises(RuntimeError, match="changed before the fallback" if retry else "changed before"):
+            dash.run_fresh(r["name"], "x", r["id"], "claude")
+    assert calls == []
+
+    live["ag"] = None
+
+    def launch_after_scan(launch_fn, agent, pick, **kw):
+        r["next"]["action"] = "Fix the new pipeline"
+        (asks.STATE / "last.json").write_text(json.dumps({"rows": [r]}))
+        return agent, launch_fn(agent, None, None, retry=False), "default"
+
+    monkeypatch.setattr(dash, "_launch_with_login", launch_after_scan)
+    assert dash.run_fresh(r["name"], "Take a fresh approach", r["id"], "claude") == {"ok": True, "agent": "codex"}
+    assert len(calls) == 1
+    assert "Next step: Fix the new pipeline" in calls[0][calls[0].index("--prompt") + 1]
+    hist = greenlight.history_file(r["name"]).read_text()
+    assert "#7 loop breaker → launched codex (not claude): Take a fresh approach" in hist
+
+    # the agent started: a history that can't be written doesn't turn the answer into a failed one (asked again, run again)
+    monkeypatch.setattr(greenlight, "history_file", lambda name: asks.STATE / "last.json" / "history.md")
+    assert dash.run_fresh(r["name"], "Again", r["id"], "claude") == {"ok": True, "agent": "codex"}
+
+    # whoever looped unknown, the answer still goes through run_fresh (its verifier rule), never plain dash.run
+    ran = []
+    monkeypatch.setattr(dash, "run_fresh", lambda name, prompt, wid, avoid, **kw: ran.append(avoid) or {"ok": True})
+    monkeypatch.setattr(dash, "run", lambda *a, **k: {}["dash.run must not launch the fresh agent"])
+    asks._do(dict(r), {"id": "fresh", "label": "Try another harness or model", "say": "Take a fresh approach"}, "you")
+    assert ran == [None]
+
+
+def test_fresh_option_on_a_looping_verifier_never_hands_verify_to_the_builder(member, monkeypatch):
+    """On the verified step, "Try another harness" keeps run's verifier rule (never the builder while another agent is
+    left, never the Full send model), and the answer names the agent it really starts."""
+    r, _ = member
+    r["mr"]["verify"] = {"sha": r["mr"]["sha"], "phase": "verify"}
+    r["agent"] = {"state": "done", "type": "codex"}  # the stuck verifier's session
+    (asks.STATE / "last.json").write_text(json.dumps({"rows": [r]}))
+
+    def stuck_card():
+        card = ws_state.load(r["card"])
+        card["id"] = r["id"]
+        card["dispatches"] = [{"ts": int(time.time()) - 60, "agent": "codex", "step": "verified", "role": "verify", "sig": "v1"},
+                              {"ts": int(time.time()) - 600, "agent": "claude", "step": "verified", "role": "build", "sig": "b1"}]
+        ws_state.save(card)
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex", "gemini"])
+    monkeypatch.setattr(dash, "live_agents", lambda: {r["id"]: ({"worktreeId": r["id"], "displayName": r["name"], "path": r["path"], "branch": r["branch"]}, None)})
+    monkeypatch.setattr(dash, "_clear_suggest_cache", lambda *a: None)
+    monkeypatch.setattr(dash.harness, "subscription_eligible", lambda chain, **k: (list(chain), []))
+    calls = []
+    monkeypatch.setattr(greenlight, "orca", lambda *a: calls.append(a) or {"ok": True})
+    loop = {"count": 2, "limit": 2, "ws": r["name"], "worktree_id": r["id"], "step": "verified"}
+
+    def fresh(route):
+        stuck_card()
+        monkeypatch.setattr(fullsend, "route", lambda: route)
+        does = asks.diagnostic_ask(r, ws_state.load(r["card"]), "footer: stuck", loop=loop)["acts"][0]["does"]
+        calls.clear()
+        res = dash.run_fresh(r["name"], "Verify it", r["id"], "codex")
+        return does, res["agent"], calls[0][calls[0].index("--agent") + 1]
+
+    # the builder is the Full send model: gemini verifies, as the answer says
+    does, agent, launched = fresh(("claude", None, None))
+    assert agent == launched == "gemini" and "fresh gemini agent (switching off codex)" in does
+    # gemini is the Full send model: only the builder is left beside the stuck verifier, so codex starts again, as said
+    does, agent, launched = fresh(("gemini", None, None))
+    assert agent == launched == "codex" and does.startswith("Starts codex again in a fresh session")
+    assert ws_state.load(r["card"])["dispatches"][0]["agent"] == "codex"  # the launch it recorded, never the builder's
+
+
+def test_park_answer_parks_the_asked_workspace_when_names_repeat(member, monkeypatch):
+    """Two worktrees with one display name: the diagnostic ask reads the asked one's row, and Park it parks that one."""
+    r, _ = member
+    twin = r | {"id": "w0", "goal": "Someone else's goal", "card": "footer-twin"}
+    asks.STATE.joinpath("last.json").write_text(json.dumps({"rows": [twin, r]}))
+    q = asks.diagnostic_ask(None, None, "footer: stuck", loop={"count": 2, "limit": 2, "ws": r["name"], "worktree_id": r["id"], "step": "ci_green"}, ws=[r["id"]])
+    assert "Add a footer" in q["text"] and "Someone else's goal" not in q["text"]
+    live = {w["id"]: ({"worktreeId": w["id"], "displayName": w["name"], "branch": "refs/heads/" + w["branch"], "comment": w["goal"]}, None) for w in (twin, r)}
+    monkeypatch.setattr(dash, "live_agents", lambda: live)
+    calls = []
+    monkeypatch.setattr(greenlight, "orca", lambda *a: calls.append(a) or {"ok": True})
+    asks._do(dict(r), {"id": "park", "label": "Park it"}, "you")
+    assert calls == [("worktree", "set", "--worktree", f"id:{r['id']}", "--comment", "Add a footer (parked)")]
+
+
+def test_fresh_option_avoids_the_full_send_model_and_refuses_a_busy_agent(member, monkeypatch):
+    """In Full send the fresh agent still skips the looping harness (dash.run would launch fullsend.route() first), and a
+    working or waiting agent is never interrupted."""
+    r, _ = member
+    (asks.STATE / "last.json").write_text(json.dumps({"rows": [r]}))
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex"])
+    monkeypatch.setattr(fullsend, "route", lambda: ("claude", "claude-opus-5-5", "high"))
+    agent = {"state": "done"}
+    monkeypatch.setattr(dash, "live_agents", lambda: {r["id"]: ({"worktreeId": r["id"], "displayName": r["name"], "path": r["path"], "branch": r["branch"]}, agent)})
+    calls = []
+    monkeypatch.setattr(greenlight, "orca", lambda *a: calls.append(a) or {"ok": True})
+    monkeypatch.setattr(dash.harness, "subscription_eligible", lambda chain, **k: (list(chain), []))
+    monkeypatch.setattr(dash, "_clear_suggest_cache", lambda *a: None)
+    assert dash.run_fresh(r["name"], "Take a fresh approach", r["id"], "claude") == {"ok": True, "agent": "codex"}
+    assert len(calls) == 1 and calls[0][calls[0].index("--agent") + 1] == "codex"
+    assert calls[0][calls[0].index("--prompt") + 1] == "Take a fresh approach\n\nNext step: verification failed 3/3 rounds" + dash.PUSH_RULE
+    for state in ("working", "waiting"):
+        agent["state"] = state
+        assert state in dash.run_fresh(r["name"], "x", r["id"], "claude")["error"]
+    assert len(calls) == 1
+
+
+def test_fresh_option_promises_and_launches_the_same_aliased_harness(member, monkeypatch):
+    """Config aliases (antigravity) are canonical in fresh_order, so the answer names the agent that really launches."""
+    r, _ = member
+    r["next"] = {"owner": "agent", "step": "ci_green", "action": "Fix CI"}
+    r["agent"] = {"state": "done", "type": "claude"}
+    (asks.STATE / "last.json").write_text(json.dumps({"rows": [r]}))
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "antigravity", "codex"])
+    monkeypatch.setattr(dash, "live_agents", lambda: {r["id"]: ({"worktreeId": r["id"], "displayName": r["name"], "path": r["path"], "branch": r["branch"]}, None)})
+    monkeypatch.setattr(dash, "_clear_suggest_cache", lambda *a: None)
+    monkeypatch.setattr(dash.harness, "subscription_eligible", lambda chain, **k: (list(chain), []))
+    calls = []
+    monkeypatch.setattr(greenlight, "orca", lambda *a: calls.append(a) or {"ok": True})
+    card = {"dispatches": [{"ts": 1, "agent": "claude", "step": "ci_green"}]}
+    assert asks._alt_agent(r, card)[:2] == ("claude", "agy")
+    assert dash.run_fresh(r["name"], "Take a fresh approach", r["id"], "claude") == {"ok": True, "agent": "agy"}
+    assert calls[0][calls[0].index("--agent") + 1] == "agy"
+
+    # the only configured harness is the looping one: it starts again, and the history doesn't claim "(not claude)"
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude"])
+    assert dash.run_fresh(r["name"], "Again", r["id"], "claude") == {"ok": True, "agent": "claude"}
+    last = greenlight.history_file(r["name"]).read_text().splitlines()[-1]
+    assert last.endswith("launched claude: Again")
+
+
+@pytest.mark.usefixtures("signed_in_agents")
+def test_fresh_option_never_avoids_a_harness_that_only_ran_out_of_quota(member, monkeypatch):
+    """A quota-lost run proved nothing (the loop counter skips it): the harness to switch off is the one that got stuck."""
+    r, _ = member
+    r["next"] = {"owner": "agent", "step": "ci_green", "action": "Fix CI"}
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex", "gemini"])
+    card = {"dispatches": [{"ts": 4, "agent": "codex", "step": "ci_green", "quota": True},
+                           {"ts": 3, "agent": "claude", "step": "ci_green"},
+                           {"ts": 2, "agent": "claude", "step": "ci_green"}]}
+    assert asks._alt_agent(r, card)[:2] == ("claude", "codex")
+    # nor one on another step (a publish that went through): the looping harness is this step's
+    card["dispatches"].insert(1, {"ts": 3, "agent": "gemini", "step": "publish@abc"})
+    assert asks._alt_agent(r, card)[:2] == ("claude", "codex")
+
+
+@pytest.mark.usefixtures("signed_in_agents")
+def test_fresh_answer_goes_stale_when_the_looping_step_moved_on(member, gl_home, monkeypatch):
+    """CI went green on the same commit between your answer and the tick: the old step's fresh agent never launches."""
+    r, _ = member
+    _tripped_loop(r, gl_home)
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex"])
+    monkeypatch.setattr(dash, "poke_streams", lambda: None)
+    _ask(r, "footer: stuck on CI.\nOptions: dispatch again | leave it", key="@stuck:footer:st", kind="agent-stuck", ask=True)
+    rec = decisions.load()[-1]
+    assert rec["loop_breaker"] is True and rec["step"] == "ci_green"
+    assert decisions.deliver(_msg(rec, "Try another harness or model"))["did"] == "tick"
+    ran = []
+    monkeypatch.setattr(dash, "run_fresh", lambda *a, **kw: ran.append(a) or {"ok": True})
+    moved = r | {"next": {"owner": "agent", "step": "verified", "action": "Verify it"}}
+    asks.run_answers([moved])
+    assert ran == [] and next(d for d in decisions.load() if d["id"] == rec["id"])["did"] == "stale"
+
+
+def test_fresh_launch_bookkeeping_failure_is_not_a_failed_answer(member, monkeypatch):
+    """The agent started: a state card that can't be written must not turn the answer into a failed one, launched again."""
+    r, _ = member
+    r["next"] = {"owner": "agent", "step": "ci_green", "action": "Fix CI"}
+    (asks.STATE / "last.json").write_text(json.dumps({"rows": [r]}))
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex"])
+    monkeypatch.setattr(dash, "live_agents", lambda: {r["id"]: ({"worktreeId": r["id"], "displayName": r["name"], "path": r["path"], "branch": r["branch"]}, None)})
+    monkeypatch.setattr(dash, "_clear_suggest_cache", lambda *a: None)
+    monkeypatch.setattr(dash.harness, "subscription_eligible", lambda chain, **k: (list(chain), []))
+    monkeypatch.setattr(greenlight, "orca", lambda *a: {"ok": True})
+
+    for err in (OSError("disk full"), AttributeError("'NoneType' object has no attribute 'get'")):
+        def broken(*a, _e=err, **k):
+            raise _e
+        monkeypatch.setattr(ws_state, "record_attempt", broken)
+        assert dash.run_fresh(r["name"], "Take a fresh approach", r["id"], "claude") == {"ok": True, "agent": "codex"}
+
+
+def test_loop_found_under_the_ping_lock_drops_a_composed_auto_answer(member, gl_home, monkeypatch):
+    """The step started looping while the model wrote a question with answers of its own ("Push it"): under the lock it goes
+    out as a question, never answered for you."""
+    import autonomy
+
+    r, _ = member
+    _tripped_loop(r, gl_home)
+    push = "footer: Push the commits made here?\nOptions: Push it | Leave it"
+    acts = [{"id": "o0", "label": "Push it", "does": "Pushes."}, {"id": "o1", "label": "Leave it", "does": "Nothing."}]
+    composed = {"text": push, "options": ["Push it", "Leave it"], "shown": ["Push it", "Leave it"], "acts": acts, "raw": push,
+                "auto": 0, "written": True}  # what compose returned before the last dispatch landed
+    monkeypatch.setattr(asks, "compose", lambda *a, **k: dict(composed))
+    sent = _ask(r, push, key="@stuck:footer:publish@race", kind="agent-stuck", ask=True, auto_ok=True)
+    rec = decisions.load()[-1]
+    assert sent.get("asked") and "auto" not in sent and decisions.is_open(rec) and not rec.get("loop_breaker")
+    sent = _ask(r, push, key="@publish", kind="agent-stuck")
+    assert sent.get("asked") and decisions.is_open(decisions.load()[-1]) and greenlight.outbox_events()[-1]["text"] == push
+    # no kind given: the one inferred from the @agent-stuck key is the one checked
+    sent = _ask(r, push, key="@agent-stuck:footer:publish@race2", kind=None, ask=True, auto_ok=True)
+    assert sent.get("asked") and "auto" not in sent
+    assert not [e for e in autonomy.audit_log() if e.get("act") == "auto"]
+
+
+@pytest.mark.usefixtures("signed_in_agents")
+def test_diagnostic_ask_never_names_a_harness_in_quota_cooldown(member, monkeypatch):
+    """The launch skips a harness in a quota cooldown, so the ask's "Try another harness" names the next one that starts;
+    with every harness cooling down it names none (not even the looping one)."""
+    r, _ = member
+    r["next"] = {"owner": "agent", "step": "ci_green", "action": "Fix CI"}
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex", "gemini"])
+    card = {"dispatches": [{"ts": 1, "agent": "claude", "step": "ci_green"}]}
+    loop = {"count": 2, "limit": 2, "step": "ci_green"}
+    assert asks._alt_agent(r, card) == ("claude", "codex", True)
+    harness.record_limit("codex", "You've hit your usage limit. Try again in 2 hours.")
+    assert harness.is_capped("codex") == "cooldown"
+    assert asks._alt_agent(r, card) == ("claude", "gemini", True)
+    does = asks.diagnostic_ask(r, card, "footer: stuck", loop=loop)["acts"][0]["does"]
+    assert "fresh gemini agent (switching off claude)" in does and "codex" not in does
+    (asks.STATE / "last.json").write_text(json.dumps({"rows": [r]}))
+    monkeypatch.setattr(dash, "live_agents", lambda: {"w1": ({"worktreeId": r["id"], "branch": r["branch"]}, None)})
+    launched = []
+
+    def launch(*args):
+        import fcntl
+        # A scan writer cannot publish between the final read and this launch.
+        with (ws_state.DIR / ".lock").open("a") as lock, pytest.raises(BlockingIOError):
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        launched.append(args[args.index("--agent") + 1])
+        return {"ok": True}
+
+    monkeypatch.setattr(greenlight, "orca", launch)
+    assert dash.run_fresh(r["name"], "Try again", r["id"], "claude")["agent"] == "gemini"
+    assert launched == ["gemini"]
+    for name in ("gemini", "claude"):
+        harness.record_limit(name, "You've hit your usage limit. Try again in 2 hours.")
+    assert asks._alt_agent(r, card) == ("claude", None, False)
+    does = asks.diagnostic_ask(r, card, "footer: stuck", loop=loop)["acts"][0]["does"]
+    assert not any(name in does for name in ("claude", "codex", "gemini")), does
+
+
+@pytest.mark.usefixtures("signed_in_agents")
+def test_fresh_answer_goes_stale_when_a_newer_scan_moved_it_before_the_launch(member, gl_home, monkeypatch):
+    """The tick's rows passed run_answers' staleness check, then a newer scan (a worker's `scan --workspace`) merged a moved
+    step into last.json before the launch: no fresh agent starts, the answer is stale and the question is written again."""
+    r, _ = member
+    _tripped_loop(r, gl_home)
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex"])
+    monkeypatch.setattr(dash, "poke_streams", lambda: None)
+    _ask(r, "footer: stuck on CI.\nOptions: dispatch again | leave it", key="@stuck:footer:race", kind="agent-stuck", ask=True)
+    rec = decisions.load()[-1]
+    assert rec["loop_breaker"] is True and decisions.deliver(_msg(rec, "Try another harness or model"))["did"] == "tick"
+    ran, said = [], []
+    monkeypatch.setattr(dash, "run_fresh", lambda *a, **kw: ran.append(a) or {"ok": True})
+    monkeypatch.setattr(asks, "_say_back", lambda rec, row, act, why, fresh=False: said.append((why, fresh)))
+    tick_row = json.loads(json.dumps(r))  # the tick's snapshot: still on ci_green
+    moved = r | {"next": {"owner": "agent", "step": "verified", "action": "Verify it"}}
+    (gl_home / "last.json").write_text(json.dumps({"rows": [moved]}))
+    assert asks.run_answers([tick_row]) == []
+    assert ran == [] and next(d for d in decisions.load() if d["id"] == rec["id"])["did"] == "stale"
+    assert said == [("its PR or step changed since you were asked", True)]
+    # a newer scan that saw nothing move: it launches
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+    _ask(r, "footer: stuck on CI.\nOptions: dispatch again | leave it", key="@stuck:footer:race2", kind="agent-stuck", ask=True)
+    rec2 = decisions.load()[-1]
+    decisions.deliver(_msg(rec2, "Try another harness or model"))
+    assert asks.run_answers([json.loads(json.dumps(r))]) == ["footer: Try another harness or model"] and len(ran) == 1
+
+
+def test_loop_ignores_ambiguous_names_and_prefers_ids(member, gl_home):
+    import autonomy
+    r, _ = member
+    _tripped_loop(r, gl_home)
+    twin = r | {"id": "other", "card": "other"}
+    (gl_home / "last.json").write_text(json.dumps({"rows": [twin, r]}))
+    assert autonomy.loop_state("agent-stuck", ws=[r["name"]]) is None
+    assert asks.compose("stuck", r["name"], [], "agent-stuck", False) is None
+    assert asks.compose("stuck", r["name"], [r["id"]], "agent-stuck", False)["loop"]["worktree_id"] == r["id"]
+
+
+def test_loop_no_alternate_or_no_agents(member, gl_home, monkeypatch):
+    r, _ = member
+    card = _tripped_loop(r, gl_home)
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude"])
+    assert asks.diagnostic_ask(r, card)["shown"][0] == "Start a fresh session"
+    monkeypatch.setitem(greenlight.CONFIG, "agents", [])
+    assert "No agent is available" in asks.diagnostic_ask(r, card)["acts"][0]["does"]
+    monkeypatch.setattr(dash, "live_agents", lambda: {r["id"]: ({"worktreeId": r["id"], "branch": r["branch"]}, None)})
+    assert dash.run_fresh(r["name"], "Try again", r["id"], "claude") == {"error": "No agents configured"}
+
+
+@pytest.mark.usefixtures("signed_in_agents")
+def test_loop_pending_park_and_newer_scan(member, gl_home, monkeypatch):
+    import autonomy
+    r, _ = member
+    _tripped_loop(r, gl_home)
+    _ask(r, "footer: stuck.\nOptions: dispatch again | leave it", key="@stuck:park", kind="agent-stuck", ask=True)
+    rec = decisions.load()[-1]
+    assert decisions.deliver(_msg(rec, "Park it"))["did"] == "tick"
+    assert autonomy.loop_state("agent-stuck", ws=[r["id"]])
+    moved = r | {"next": {"step": "verified"}}
+    (gl_home / "last.json").write_text(json.dumps({"rows": [moved]}))
+    monkeypatch.setattr(dash, "park", lambda *a, **kw: pytest.fail("parked after the step moved"))
+    monkeypatch.setattr(asks, "_say_back", lambda *a, **kw: None)
+    assert asks.run_answers([r]) == []
+    assert decisions.load()[-1]["did"] == "stale"
+
+
+def test_loop_reset_between_compose_and_delivery(member, gl_home, monkeypatch):
+    r, _ = member
+    card = _tripped_loop(r, gl_home)
+    text = "footer: stuck.\nOptions: dispatch again | leave it"
+    q = asks.compose(text, "@stuck:race", [r["id"]], "agent-stuck", True)
+    assert q["loop"]
+    ws_state.save(card | {"dispatches": []})
+    monkeypatch.setattr(asks, "compose", lambda *a, **kw: q)
+    assert _ask(r, text, key="@stuck:race", kind="agent-stuck", ask=True) is None
+    assert not decisions.load()
+
+
+def test_loop_mixed_id_and_unrelated_name_is_not_one_workspace(member, gl_home):
+    import autonomy
+    r, _ = member
+    _tripped_loop(r, gl_home)
+    other = r | {"id": "w2", "name": "header", "card": "header"}
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r, other]}))
+    assert autonomy.loop_state("agent-stuck", ws=[r["id"], other["name"]]) is None
+
+
+@pytest.mark.usefixtures("signed_in_agents")
+def test_interrupted_loop_answer_neither_replays_nor_resets(member, gl_home, monkeypatch):
+    import autonomy
+    r, _ = member
+    _tripped_loop(r, gl_home)
+    _ask(r, "footer: stuck.\nOptions: dispatch again | leave it", key="@stuck:interrupt", kind="agent-stuck", ask=True)
+    rec = decisions.load()[-1]
+    assert decisions.deliver(_msg(rec, "Park it"))["did"] == "tick"
+
+    def interrupt(*args, **kwargs):
+        raise SystemExit(1)
+
+    monkeypatch.setattr(dash, "park", interrupt)
+    with pytest.raises(SystemExit):
+        asks.run_answers([r])
+    assert decisions.load()[-1]["did"] == "unconfirmed"
+    assert asks.run_answers([r]) == []
+    assert autonomy.loop_state("agent-stuck", ws=[r["id"]])
+
+
+def test_loop_actions_reject_a_new_goal_on_the_same_step(member, gl_home, monkeypatch):
+    r, _ = member
+    _tripped_loop(r, gl_home)
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r | {"goal": "New goal"}]}))
+    monkeypatch.setattr(dash, "park", lambda *a, **kw: pytest.fail("parked the new goal"))
+    monkeypatch.setattr(dash, "run_fresh", lambda *a, **kw: pytest.fail("launched on an old goal"))
+    for action in ("park", "fresh"):
+        with pytest.raises(asks.StaleAnswer, match="goal"):
+            asks._do(r, {"id": action, "say": "Try again"}, "user")
+
+
+@pytest.mark.usefixtures("signed_in_agents")
+def test_loop_hint_button_alone_does_not_reset_the_budget(member, gl_home):
+    import autonomy
+    r, _ = member
+    _tripped_loop(r, gl_home)
+    _ask(r, "footer: stuck.\nOptions: dispatch again | leave it", key="@stuck:hint", kind="agent-stuck", ask=True)
+    rec = decisions.load()[-1]
+    assert decisions.deliver(_msg(rec, "Give a hint"))["did"] == "chief"
+    assert autonomy.loop_state("agent-stuck", ws=[r["id"]])
+    typed = decisions.load()[-1] | {"answer": "Check the CI fixture", "picked": None}
+    assert autonomy.loop_state("agent-stuck", ws=[r["id"]], recs=[typed]) is None
+
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("change", ["head", "rebase", "park", "clear"])
+@pytest.mark.usefixtures("signed_in_agents")
+def test_fresh_rechecks_scan_after_routing_and_before_each_launch(member, gl_home, monkeypatch, fallback, change):
+    r, _ = member
+    if change == "park":
+        # An unchanged blank comment must still allow the first attempt with a backfilled goal.
+        r.update(comment="", _goal_backfill=True)
+    _tripped_loop(r, gl_home)
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex", "gemini"])
+    monkeypatch.setattr(dash, "poke_streams", lambda: None)
+    monkeypatch.setattr(asks, "_say_back", lambda *a, **kw: None)
+    _ask(r, "footer: stuck on CI.\nOptions: dispatch again | leave it", key="@stuck:footer:race", kind="agent-stuck", ask=True)
+    rec = decisions.load()[-1]
+    decisions.deliver(_msg(rec, "Try another harness or model"))
+    launched = []
+
+    def live():
+        comment = r.get("comment", r["goal"])
+        if bool(launched) == fallback and change in ("park", "clear"):
+            # No rescan. On the first attempt even the initial live lookup sees the edit.
+            comment = "Do not dispatch (parked)" if change == "park" else ""
+        elif bool(launched) == fallback:
+            moved = r | ({"mr": r["mr"] | {"sha": "new-head"}} if change == "head" else {"rebase": True})
+            (gl_home / "last.json").write_text(json.dumps({"rows": [moved]}))
+        return {"w1": ({"worktreeId": r["id"], "branch": r["branch"], "comment": comment}, None)}
+
+    def launch(*args):
+        launched.append(args[args.index("--agent") + 1])
+        raise FileNotFoundError("missing agent")
+
+    monkeypatch.setattr(dash, "live_agents", live)
+    monkeypatch.setattr(greenlight, "orca", launch)
+    assert asks.run_answers([r]) == []
+    assert launched == (["codex"] if fallback else [])
+    assert next(d for d in decisions.load() if d["id"] == rec["id"])["did"] == "stale"
+
+
+def test_verbatim_loop_findings_keep_the_original_options(member, gl_home):
+    r, _ = member
+    _tripped_loop(r, gl_home)
+    text = "Independent review found missing work.\nOptions: dispatch again | leave it"
+    sent = _ask(r, text, key="@stuck:verbatim", kind="agent-stuck", verbatim=True)
+    rec = decisions.load()[-1]
+    assert not rec.get("loop_breaker") and "missing work" in rec["question"]
+    assert rec["options"] == ["dispatch again", "leave it"]
+    assert "auto" not in sent and decisions.is_open(rec)
+
+
+@pytest.mark.parametrize("field", ["goal", "sha"])
+def test_loop_snapshot_changes_before_delivery(member, gl_home, field):
+    import autonomy
+    r, _ = member
+    _tripped_loop(r, gl_home)
+    before = autonomy.loop_state("agent-stuck", row=r)
+    (r if field == "goal" else r["mr"])[field] = "changed"
+    assert before and before != autonomy.loop_state("agent-stuck", row=r)
+
+
+def test_park_does_not_overwrite_a_new_live_goal(member, gl_home, monkeypatch):
+    r, _ = member
+    _tripped_loop(r, gl_home)
+    live = {"worktreeId": r["id"], "comment": "New goal"}
+    monkeypatch.setattr(dash, "live_agents", lambda: {r["id"]: (live, None)})
+    monkeypatch.setattr(greenlight, "orca", lambda *a: pytest.fail("overwrote a changed goal"))
+    with pytest.raises(asks.StaleAnswer):
+        asks._do(r, {"id": "park"}, "user")
+
+
+@pytest.mark.parametrize("action", ["park", "fresh"])
+@pytest.mark.usefixtures("signed_in_agents")
+def test_live_change_while_waiting_for_scan_lock(member, gl_home, monkeypatch, action):
+    import contextlib
+    r, _ = member
+    _tripped_loop(r, gl_home)
+    w = {"worktreeId": r["id"], "branch": r["branch"], "comment": r["goal"]}
+    state = {"live": (w, None)}
+    lock = ws_state.lock
+
+    @contextlib.contextmanager
+    def changed():
+        with lock():
+            state["live"] = (w | {"comment": "changed"}, None) if action == "park" else (w, {"state": "working"})
+            yield
+
+    monkeypatch.setattr(ws_state, "lock", changed)
+    monkeypatch.setattr(dash, "live_agents", lambda: {r["id"]: state["live"]})
+    monkeypatch.setattr(greenlight, "orca", lambda *a: pytest.fail("acted on stale live state"))
+    if action == "park":
+        with pytest.raises(asks.StaleAnswer):
+            asks._do(r, {"id": "park"}, "user")
+    else:
+        result = dash.run_fresh(r["name"], "x", r["id"], "claude")
+        assert result == {"error": "The workspace changed before launch"}
+
+
+@pytest.mark.parametrize("full_send", [False, True])
+@pytest.mark.usefixtures("signed_in_agents")
+def test_loop_defers_capped_fork_then_delivers_once(member, gl_home, monkeypatch, full_send):
+    import autonomy
+    r, _ = member
+    _tripped_loop(r, gl_home)
+    if not full_send:
+        fullsend.set_member(r["path"], r["name"], r["card"], False, wid=r["id"], branch=r["branch"])
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex"])
+    for agent in ("claude", "codex"):
+        harness.record_limit(agent, "You've hit your usage limit. Try again in 2 hours.")
+
+    def fork():
+        return greenlight.ping("footer: stuck.\nOptions: dispatch again | leave it", key="@stuck:footer:x",
+                               ws=[r["id"]], kind="agent-stuck", ask=True)
+
+    assert not greenlight.ping("footer: stuck", key="@stuck:footer:x", ws=[r["id"]], kind="agent-stuck")
+    assert not fork()
+    assert not decisions.load() and not greenlight.outbox_events() and not greenlight.pinged()
+    (gl_home / "provider-limits.json").unlink()
+    sent = fork()
+    assert sent["asked"] and fork() == sent
+    original = decisions.load()[0]
+    ws_state.record_activity(r["card"], "CI check finished")
+    assert fork() == sent
+    harness.record_limit("codex", "You've hit your usage limit. Try again in 2 hours.")
+    assert fork() == sent
+    assert decisions.load() == [original]
+    (gl_home / "provider-limits.json").unlink()
+    assert fork() == sent
+    assert decisions.deliver(_msg(original, "Park it"))["did"] == "tick"
+    assert len(greenlight.outbox_events()) == len(decisions.load()) == 1
+    assert decisions.load()[0]["loop_breaker"]
+    assert len([a for a in autonomy.audit_log() if a.get("act") == "held"]) == 1
+
+
+@pytest.mark.parametrize("change", ["count", "approach", "agent"])
+@pytest.mark.usefixtures("signed_in_agents")
+def test_loop_new_attempt_supersedes_open_fork(member, gl_home, change):
+    r, _ = member
+    card = _tripped_loop(r, gl_home)
+
+    def fork():
+        return greenlight.ping("footer: stuck.\nOptions: dispatch again | leave it", key="@stuck:footer:x",
+                               ws=[r["id"]], kind="agent-stuck", ask=True)
+
+    original = fork()["asked"]
+    if change == "count":
+        card["dispatches"].insert(0, card["dispatches"][0] | {"ts": int(time.time()), "sig": "ci@new"})
+    elif change == "approach":
+        card["failed_approaches"] = ["Retrying the same job failed"]
+    else:
+        card["dispatches"][0]["agent"] = "codex"
+    ws_state.save(card)
+    assert fork()["asked"] != original
+    assert decisions.load()[0]["closed"] == "superseded"
+
+
+@pytest.mark.parametrize("retry", ["Stuck?", "CI timed out again"])
+@pytest.mark.usefixtures("signed_in_agents")
+def test_cli_loop_retries_share_one_answer(member, gl_home, retry, monkeypatch):
+    import autonomy
+
+    r, _ = member
+    _tripped_loop(r, gl_home)
+
+    def ping(key, text):
+        greenlight.ping_cli(["--kind", "agent-stuck", "--ws", r["id"], "--key", key, text])
+
+    r["next"]["action"] = "Fix CI (pipeline failed: https://ci.example.com/1)"
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+    keys = ["@stuck:footer:3", "@stuck:footer:4"]
+    for key, reason in zip(keys, ["Stuck?", retry], strict=True):
+        ping(key, f"{reason}\nOptions: dispatch again | leave it")
+    r["next"]["action"] = "Fix CI (pipeline failed: https://ci.example.com/2)"
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+    keys.append("@stuck:footer:5")
+    ping(keys[-1], f"{retry}\nOptions: dispatch again | leave it")
+    original, = decisions.load()
+    assert "https://ci.example.com/" not in original["acts"][0]["say"]
+    assert len(greenlight.outbox_events()) == 1
+    assert len([a for a in autonomy.audit_log() if a.get("act") == "held"]) == 1
+    events = (gl_home / "diag" / "events.jsonl").read_text().splitlines()
+    assert [e["did"] for e in map(json.loads, events) if e.get("guard") == "loop"] == ["held"]
+    for _ in range(2):
+        assert decisions.deliver(_msg(original, "Park it"))["id"] == original["id"]
+    for key in keys:
+        assert orchestrate.fork_answer({"ping_key": key}, ws_state.decision_records())["id"] == original["id"]
+    live = {"worktreeId": r["id"], "displayName": r["name"], "branch": r["branch"], "comment": r["goal"]}
+    monkeypatch.setattr(dash, "live_agents", lambda: {r["id"]: (live, None)})
+    writes = []
+    monkeypatch.setattr(greenlight, "orca", lambda *args: writes.append(args) or {"ok": True})
+    assert asks.run_answers([r]) == ["footer: Park it"]
+    assert asks.run_answers([r]) == []
+    assert writes == [("worktree", "set", "--worktree", f"id:{r['id']}", "--comment", "Add a footer (parked)")]
+    assert len(decisions.load()) == 1
+
+
+@pytest.mark.parametrize("options", [["Push it", "Leave it"], ["Dispatch again", "Push it", "Leave it"]])
+def test_cli_loop_custom_options_stay_manual(member, gl_home, options):
+    r, say = member
+    _tripped_loop(r, gl_home)
+    text = "Publish local commits?\nOptions: " + " | ".join(options)
+    greenlight.ping_cli(["--kind", "agent-stuck", "--ws", r["id"], "--key", "@publish", text])
+    rec, = decisions.load()
+    assert decisions.is_open(rec) and rec["options"] == options
+    assert greenlight.outbox_events()[0]["text"] == text and not say["prompts"]
+
+
+@pytest.mark.parametrize("original_first", [True, False])
+@pytest.mark.usefixtures("signed_in_agents")
+def test_loop_retry_takes_over_an_existing_key(member, gl_home, original_first):
+    r, _ = member
+    _tripped_loop(r, gl_home)
+
+    def fork(key, why):
+        return _ask(r, f"{why}?\nOptions: dispatch again | leave it", key=key, kind="agent-stuck", ask=True)["asked"]
+
+    if original_first:
+        original = fork("@one", "Stuck")
+    # A separate question owns the second key until the diagnostic takes it over.
+    other = _ask(r, "Publish commits?\nOptions: Push it | Leave it", key="@two", kind="agent-stuck", ask=True)["asked"]
+    if not original_first:
+        original = fork("@one", "Stuck")
+    assert fork("@two", "Stuck") == original
+    records = decisions.load()
+    assert next(d for d in records if d["id"] == other)["closed"] == "superseded"
+    for key in ("@one", "@two"):
+        assert orchestrate.fork_record({"ping_key": key}, records)["id"] == original
+
+
+@pytest.mark.parametrize("change", ["withdraw", "head", "branch", "scan", "live"])
+@pytest.mark.parametrize("choice", ["Park it", "Try another harness or model"])
+@pytest.mark.usefixtures("signed_in_agents")
+def test_saved_loop_reply_stays_with_original_situation(member, gl_home, monkeypatch, change, choice):
+    r, _ = member
+    _tripped_loop(r, gl_home)
+
+    def ping(key):
+        greenlight.ping_cli(["--kind", "agent-stuck", "--ws", r["id"], "--key", "@stuck:footer:" + key,
+                             "Stuck?\nOptions: dispatch again | leave it"])
+
+    ping("3")
+    ping("4")
+    original, = decisions.load()
+    reply = _msg(original, choice)
+    if change == "withdraw":
+        greenlight.resolve("@stuck:footer:4", "withdrawn")
+        assert original["key"] not in greenlight.pinged()
+        assert any(e.get("resolve") == original["key"] for e in greenlight.outbox_events())
+        assert decisions.deliver(reply)["did"] == "stale"
+        return
+    if change == "head":
+        r["mr"]["sha"] = "def456"
+        (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+        ping("5")
+        newest = decisions.load()[-1]
+        assert newest["question"] != original["question"]
+        assert decisions.split_options(greenlight.outbox_events()[-1]["text"])[0] == newest["question"]
+    elif change in ("branch", "scan"):
+        (gl_home / "last.json").write_text(json.dumps({"rows": [r | {"branch": "other"}]}))
+        if change == "branch":
+            r["branch"] = "other"
+    live = {"worktreeId": r["id"], "branch": "other" if change == "live" else r["branch"], "comment": r["goal"]}
+    monkeypatch.setattr(dash, "live_agents", lambda: {r["id"]: (live, None)})
+    monkeypatch.setattr(greenlight, "orca", lambda *a: pytest.fail("acted on a stale reply"))
+    monkeypatch.setattr(asks, "_say_back", lambda *a, **kw: None)
+    assert decisions.deliver(reply)["id"] == original["id"]
+    assert asks.run_answers([r]) == []
+    assert decisions.load()[0]["did"] == "stale"
+    if change == "head":
+        assert decisions.is_open(decisions.load()[-1])
+
+
+@pytest.mark.parametrize("failure", ["outbox", "journal"])
+@pytest.mark.usefixtures("signed_in_agents")
+def test_withdraw_after_loop_delivery_recovered_under_alias(member, gl_home, monkeypatch, failure):
+    r, _ = member
+    _tripped_loop(r, gl_home)
+
+    def ping(key):
+        greenlight.ping_cli(["--kind", "agent-stuck", "--ws", r["id"], "--key", key, "Stuck?\nOptions: dispatch again | leave it"])
+
+    ping("@stuck:footer:a")
+    (gl_home / "outbox.jsonl").unlink()  # simulate an interrupted append after recording the question
+    ping("@stuck:footer:b")
+    assert greenlight.outbox_events()[-1]["key"] == "@stuck:footer:b"
+    with decisions.book() as records:
+        records.insert(0, {"via": "chat", "workspace": "footer", "question": "Old journal entry"})
+    with monkeypatch.context() as patch:
+        def interrupted(*args):
+            raise OSError("interrupted")
+
+        if failure == "journal":
+            patch.setattr(decisions.os, "replace", interrupted)
+        else:
+            patch.setattr(greenlight, "outbox", interrupted)
+        with pytest.raises(OSError):
+            greenlight.resolve("@stuck:footer:a", "withdrawn")
+    assert decisions.is_open(decisions.load()[-1])
+    before = len(greenlight.outbox_events())
+    assert "@stuck:footer:b" in greenlight.pinged()
+    greenlight.resolve("@stuck:footer:a", "withdrawn")
+    assert decisions.deliver(_msg(decisions.load()[-1], "Park it"))["did"] == "stale"
+    assert "@stuck:footer:b" not in greenlight.pinged()
+    assert any(e.get("resolve") == "@stuck:footer:b" for e in greenlight.outbox_events()[before:])
+
+
+def _loop_with_spare_dispatch(r, gl_home):
+    # Keep the loop tripped even when one launch is later attributed to quota.
+    card = _tripped_loop(r, gl_home)
+    card["dispatches"].insert(0, card["dispatches"][0] | {"ts": int(time.time()), "sig": "ci@4"})
+    ws_state.save(card)
+    return card
+
+
+def _change_evidence(card, change):
+    if change == "failed":
+        card["failed_approaches"] = ["Retrying the job failed"]
+    elif change == "clipped":
+        card["failed_approaches"] = ["x" * 300 + "second failure"]
+    else:
+        card["dispatches"][0]["quota"] = True
+    ws_state.save(card)
+
+
+@pytest.mark.parametrize("change", ["dispatch", "failed", "quota"])
+@pytest.mark.parametrize("when", ["open", "queued", "before_ping", "live"])
+@pytest.mark.parametrize("choice", ["Park it", "Try another harness or model"])
+@pytest.mark.usefixtures("signed_in_agents")
+def test_loop_dispatch_invalidates_old_actions_across_keys(member, gl_home, monkeypatch, when, choice, change):
+    r, _ = member
+    card = _tripped_loop(r, gl_home) if change == "dispatch" else _loop_with_spare_dispatch(r, gl_home)
+
+    def ping(key):
+        greenlight.ping_cli(["--kind", "agent-stuck", "--ws", r["id"], "--key", "@stuck:footer:" + key,
+                             "Stuck?\nOptions: dispatch again | leave it"])
+
+    ping("A")
+    old, = decisions.load()
+    reply = _msg(old, choice)
+    if when != "open":
+        assert decisions.deliver(reply)["did"] == "tick"
+
+    def advance():
+        if change != "dispatch":
+            return _change_evidence(card, change)
+        dispatches = card["dispatches"]
+        dispatches.insert(0, dispatches[0] | {"agent": "codex", "ts": int(time.time())})
+        if when != "open":
+            dispatches.pop()  # same count, different attempt
+        ws_state.save(card)
+
+    def live_agents():
+        if when == "live":
+            advance()
+        return {r["id"]: ({"worktreeId": r["id"], "branch": r["branch"], "comment": r["goal"]}, None)}
+
+    if when != "live":
+        advance()
+    if when in ("open", "queued"):
+        ping("E")
+    monkeypatch.setattr(dash, "live_agents", live_agents)
+    monkeypatch.setattr(greenlight, "orca", lambda *a: pytest.fail("acted on an earlier dispatch"))
+    if when == "open":
+        assert decisions.deliver(reply)["did"] == "stale"
+    assert asks.run_answers([r]) == []
+    if when != "open":
+        assert decisions.load()[0]["did"] == "stale"
+    if when in ("open", "queued"):
+        assert [d["key"] for d in decisions.load() if decisions.is_open(d)] == ["@stuck:footer:E"]
+
+
+@pytest.mark.usefixtures("signed_in_agents")
+@pytest.mark.parametrize("changed", [False, True])
+def test_failed_loop_action_keeps_dispatch_history_on_retry(member, gl_home, monkeypatch, changed):
+    r, _ = member
+    card = _tripped_loop(r, gl_home)
+    _ask(r, "Stuck?\nOptions: dispatch again | leave it", key="@stuck:retry", kind="agent-stuck", ask=True)
+    old, = decisions.load()
+    assert decisions.deliver(_msg(old, "Try another harness or model"))["did"] == "tick"
+
+    def busy():
+        if changed:
+            card["dispatches"][0]["agent"] = "codex"
+            ws_state.save(card)
+            _ask(r, "Stuck?\nOptions: dispatch again | leave it", key="@stuck:new", kind="agent-stuck", ask=True)
+        return {r["id"]: ({"worktreeId": r["id"]}, {"state": "working"})}
+
+    monkeypatch.setattr(dash, "live_agents", busy)
+    assert "failed" in asks.run_answers([r])[0]
+    first, retry = decisions.load()
+    assert first["did"] == "failed" and decisions.is_open(retry)
+    assert retry["key"] == ("@stuck:new" if changed else old["key"])
+    assert (retry["loop_snapshot"] != old["loop_snapshot"]) == changed
+
+
+@pytest.mark.usefixtures("signed_in_agents")
+@pytest.mark.parametrize("answer", ["Narrow the goal", "Check the footer bounds"])
+@pytest.mark.parametrize("change", ["sha", "goal", "step", "branch", "attempt", "failed", "quota", "clipped", "none"])
+def test_loop_chief_reply_requires_current_situation(member, gl_home, answer, change):
+    import autonomy
+
+    r, _ = member
+    card = _loop_with_spare_dispatch(r, gl_home) if change == "quota" else _tripped_loop(r, gl_home)
+
+    def ping(key):
+        return _ask(r, "Stuck?\nOptions: dispatch again | leave it", key="@stuck:" + key, kind="agent-stuck")
+
+    if change == "clipped":
+        card["failed_approaches"] = ["x" * 300 + "first failure"]
+        ws_state.save(card)
+    ping("A")
+    old, = decisions.load()
+    reply = _msg(old, answer)
+    if change == "none":
+        assert decisions.deliver(reply)["did"] == "chief"
+        assert autonomy.loop_state("agent-stuck", row=r) is None
+        return
+    if change in ("failed", "quota", "clipped"):
+        _change_evidence(card, change)
+    elif change == "attempt":
+        card["dispatches"][0]["agent"] = "codex"
+        ws_state.save(card)
+    else:
+        {"step": r["next"], "sha": r["mr"]}.get(change, r)[change] = "changed"
+        (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+    assert decisions.deliver(reply)["did"] == "stale"
+    assert decisions.heard(reply) is None
+    assert decisions.load()[0]["answer"] is None
+    if change == "step":
+        return
+    ping("B")
+    current = decisions.load()[-1]
+    if change in ("failed", "quota", "clipped"):
+        assert decisions.load()[0]["closed"] == "superseded"
+    assert current["id"] != old["id"] and decisions.is_open(current)
+    assert decisions.deliver(reply)["did"] == "stale"
+    assert autonomy.loop_state("agent-stuck", row=r)["count"] == 2
+    assert "auto" not in (ping("C") or {})
+    assert decisions.load()[-1]["id"] == current["id"] and decisions.is_open(decisions.load()[-1])

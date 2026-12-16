@@ -45,11 +45,13 @@ import os
 import re
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import decisions  # noqa: E402
+import diag  # noqa: E402
 from _gl import state_io  # noqa: E402
 
 decide: Any
@@ -82,7 +84,9 @@ MIN_BAND = 5          # proposals in a tier before its measured accuracy caps P
 GRADUATE = 10         # tier-1-strength proposals, right >= T1 of the time, before a kind is suggested for opt-in
 HALF_LIFE = 14 * 86400  # the gate forgets a dismissal (and an answer) by half every two weeks
 STALE = 24 * 3600     # a proactive question left unanswered this long was ignored
-DEFAULTS: dict[str, Any] = {"auto": [], "gate": 0.35, "written_bar": []}  # written_bar: asks.bar (Full send's own answers), set_written_bar
+LOOP_WINDOW = 24 * 3600  # window for counting repeated stucks on the same workspace + step
+LOOP_MAX = 11  # the highest limit the state card can show: ws_state keeps its 12 newest dispatches
+DEFAULTS: dict[str, Any] = {"auto": [], "gate": 0.35, "written_bar": [], "loop_limit": 2}  # written_bar: asks.bar (Full send's own answers), set_written_bar
 RUBRIC = ("Is this message worth interrupting the user for right now? 1 when it is concrete and new: it names a "
           "specific workspace or MR, says what changed, and asks for one decision only they can make. 0 when it is "
           "filler, a status recap, a repeat, or something greenlight could do or wait out by itself.")
@@ -97,6 +101,7 @@ PREFLIGHT_RUBRICS = {
 NOOP_RE = re.compile(r"^\s*(?:keep draft|keep it a draft|keep workspace|keep the workspace)\s*[.!]?\s*$", re.I)
 HIGH_RE = re.compile(r"\b(?:merge[sd]?|deploy(?:ed)?|sign(?:ed)?[ -]?off|approve[sd]?|release[sd]?|publish(?:ed)?|force|ship)\b", re.I)
 GONE_RE = re.compile(r"\b(?:delete[sd]?|remove[sd]?|close[sd]?|discard(?:ed)?|drop(?:ped)?|kill(?:ed)?|abandon(?:ed)?|wipe[sd]?|reset|stop)\b", re.I)
+LOOP_NON_DISPATCH_RE = re.compile(r"^(?:leave|park|stop|skip|wait|hold|keep|no|cancel|abort|i['\u2019]ll|i will)\b", re.I)  # I'll / I’ll
 
 
 def risk(option):
@@ -108,12 +113,49 @@ def risk(option):
     return "low" if NOOP_RE.fullmatch(option) else "medium"
 
 
-def settings():
+def _valid_limit(v):
+    """A loop limit from config: an int >= 0, capped at LOOP_MAX (the card keeps 12 dispatches, so 11 re-stucks at most)."""
+    return min(v, LOOP_MAX) if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+
+
+def _config_loop_limit():
+    try:
+        cfg = json.loads((STATE / "config.json").read_text())
+    except (OSError, ValueError):
+        return None
+    aut = cfg.get("autonomy") if isinstance(cfg, dict) else None
+    return _valid_limit(aut.get("loop_limit")) if isinstance(aut, dict) else None
+
+
+def _raw_settings():
     try:
         s = json.loads((STATE / "autonomy.json").read_text())
+        return s if isinstance(s, dict) else {}
     except (OSError, ValueError):
-        s = {}
-    return DEFAULTS | {k: v for k, v in s.items() if k in DEFAULTS}
+        return {}
+
+
+def settings():
+    s = _raw_settings()
+    out = dict(DEFAULTS)
+    if (cfg_limit := _config_loop_limit()) is not None:
+        out["loop_limit"] = cfg_limit
+    for k, v in s.items():
+        if k not in DEFAULTS:
+            continue
+        if k == "loop_limit":
+            if (lim := _valid_limit(v)) is not None:
+                out[k] = lim
+        else:
+            out[k] = v
+    return out
+
+
+def loop_limit(s=None):
+    """Configured re-stuck threshold for the loop breaker (0 disables it)."""
+    cur = settings() if s is None else s
+    lim = _valid_limit(cur.get("loop_limit")) if isinstance(cur, dict) else None
+    return DEFAULTS["loop_limit"] if lim is None else lim
 
 
 def save_settings(s):
@@ -338,7 +380,187 @@ def candidates(cal=None, s=None):
     return out
 
 
-def propose(kind, text, recs=None, s=None, full_send=None):
+def resolve_row(ws=(), text=""):
+    """Single scan row matching `ws` (ids or names) or inferred from `text`, else None."""
+    scanned = decisions.rows()
+    ws_list = [ws] if isinstance(ws, str) else list(ws or ())
+    hit = [r for r in scanned if r.get("id") and r["id"] in ws_list]
+    # An ID disambiguates its own display name, but a different name still makes this a group.
+    names = set(ws_list) - {v for r in hit for v in (r["id"], r.get("name"))}
+    hit.extend(r for r in scanned if r.get("name") and r["name"] in names)
+    if not hit and text:
+        hit = [r for r in scanned if r.get("name") and len(r["name"]) > 3
+               and re.search(rf"(?<![\w/.-]){re.escape(r['name'])}(?![\w/-])", text)]
+    uniq = list({r.get("id") or r.get("name"): r for r in hit}.values())
+    return uniq[0] if len(uniq) == 1 else None
+
+
+def _same_ws(r, wid, ws_name):
+    r_wid, r_ws = r.get("worktree_id"), r.get("workspace")
+    if wid and r_wid:
+        return r_wid == wid
+    return bool((wid and r_ws == wid) or (ws_name and r_ws == ws_name))
+
+
+def _is_dispatch_answer(r):
+    """Whether an auto-answered record dispatched work (not undone, not 'leave it' / 'park it')."""
+    if r.get("did") in ("undone", "failed", "stale", "late"):  # withdrawn, or nothing launched
+        return False
+    if r.get("acts"):
+        p, acts = r.get("picked"), r.get("acts")
+        if isinstance(p, int) and 0 <= p < len(acts):
+            aid = acts[p].get("id")
+            if aid in ("tell", "fix", "verify", "fresh"):
+                return True
+            if aid != "o0":
+                return False
+            return norm((r.get("options") or [r.get("answer")])[0]) == "dispatch again"
+    return not LOOP_NON_DISPATCH_RE.match(norm(r.get("answer") or ""))
+
+
+def _last_loop_reset(recs, wid, ws_name, step, cutoff):
+    """Newest valid human answer to a loop-breaker ask for this workspace + step within the window, else 0."""
+    import asks  # noqa: PLC0415
+    latest = 0
+    for r in recs:
+        if not r.get("loop_breaker") or not human(r) or r.get("did") in ("failed", "stale", "late"):
+            continue
+        action = (asks.chosen(r) or {}).get("id")
+        if action == "hint" or (action in ("fresh", "park") and r.get("did") not in ("done", "over")):
+            # The hint button asks for input. Only a typed reply actually supplies it.
+            continue
+        if not _same_ws(r, wid, ws_name):
+            continue
+        r_step = r.get("step") or ""
+        if (step and r_step != step) or (not step and r_step):
+            continue
+        ts = int(r.get("answered") or r.get("ts") or 0)
+        if ts >= cutoff and ts > latest:
+            latest = ts
+    return latest
+
+
+def _auto_dispatch_times(recs, wid, ws_name, step, cutoff, reset_ts=0):
+    """Prior auto-answered agent-stuck dispatch records for the same workspace + step within the loop window."""
+    candidates = []
+    for r in recs:
+        if r.get("answer_via") != "auto" or r.get("kind") != "agent-stuck":
+            continue
+        ts = r.get("answered") or r.get("ts") or 0
+        if ts < cutoff or (reset_ts and ts <= reset_ts) or not _same_ws(r, wid, ws_name):
+            continue
+        r_step = r.get("step") or ""
+        if (step and r_step != step) or (not step and r_step):
+            continue
+        if _is_dispatch_answer(r):
+            candidates.append((r.get("id"), ts))
+    if not candidates:
+        return []
+    # Plain answers have no queued action, so undo records their withdrawal only in the audit.
+    undone = {e["record"] for e in audit_log() if isinstance(e, dict) and e.get("act") == "auto"
+              and e.get("undone") and isinstance(e.get("record"), str)}
+    return [ts for rid, ts in candidates if rid not in undone]
+
+
+def eligible_dispatch(d, step, row, dispatches):
+    """A real attempt on this step, still relevant to the current workspace."""
+    import ws_state  # noqa: PLC0415
+    if not isinstance(d, dict) or d.get("pending") or (step and d.get("step") != step):
+        return False
+    if d.get("agent") in ("launch interrupted", "launch pending") or d.get("quota"):
+        return False
+    return not row or not (ws_state.died_on_quota(d, row, dispatches) or ws_state.moved_on(d, row, dispatches))
+
+
+def _restucks(card, step, cutoff, row, reset_ts, times):
+    """Pair each decision with its next launch, once. Keep decision-only evidence where card history is missing."""
+    dispatches = card.get("dispatches") or []
+    in_window = prior = 0
+    launches = []
+    for d in dispatches:
+        if not isinstance(d, dict) or d.get("step") != step:
+            continue
+        ts = d.get("ts") or 0
+        eligible = eligible_dispatch(d, step, row, dispatches)
+        if not d.get("source") or d["source"] in ("orchestrate", "ask"):  # never pair a manual launch
+            launches.append((ts, eligible))
+        if not eligible:
+            continue
+        if reset_ts and ts <= reset_ts:
+            continue
+        if ts >= cutoff:
+            in_window += 1
+        else:
+            prior += 1
+    # Both journals use integer seconds. Give simultaneous answers the same window. A launch
+    # stamped at its start may be the preceding attempt, so prefer the next launch when available.
+    auto_n = len(times)
+    until = float("inf")
+    for answered, n in sorted(Counter(times).items(), reverse=True):
+        candidates = [run for run in launches if answered <= run[0] <= until]
+        candidates.sort(key=lambda run: (run[0] == answered, run[0]))
+        for run in candidates[:n]:
+            launches.remove(run)
+            auto_n -= int(not run[1])
+        until = answered
+    return max(auto_n, in_window if prior else max(0, in_window - 1))
+
+
+def loop_applies(text, ask=False):
+    """Replace the stuck fork or a bare stuck notification, preserving callers' own choices."""
+    options = decisions.split_options(text or "")[1]
+    return (not ask and not options) or [norm(o) for o in options] == ["dispatch again", "leave it"]
+
+
+def loop_state(kind, *, ws=(), text="", step=None, recs=None, s=None, now=None, row=None, card=None):
+    """Loop-breaker info when the same workspace + step re-stuck >= loop_limit times in 24h after a dispatch, else None."""
+    lim = loop_limit(s)
+    if lim <= 0 or decisions.slug(kind or "") != "agent-stuck":
+        return None
+    ws_list = [ws] if isinstance(ws, str) else list(ws or ())
+    row = resolve_row(ws_list, text) if row is None else row
+    wid = (row or {}).get("id") or (ws_list[0] if len(ws_list) == 1 else "")
+    ws_name = (row or {}).get("name") or (ws_list[0] if len(ws_list) == 1 else "")
+    card_key = (row or {}).get("card") or ws_name
+    step = step if step is not None else ((row or {}).get("next") or {}).get("step") or ""
+    if not (wid or ws_name):
+        return None
+    now = time.time() if now is None else now
+    cutoff = now - LOOP_WINDOW
+    recs = decisions.load() if recs is None else recs
+    reset_ts = _last_loop_reset(recs, wid, ws_name, step, cutoff)
+    times = _auto_dispatch_times(recs, wid, ws_name, step, cutoff, reset_ts=reset_ts)
+    if step and card is None and card_key:
+        import ws_state  # noqa: PLC0415
+        card = ws_state.load(card_key) if ws_state.path(card_key).exists() else {}
+    count = len(times)
+    if step and card and not (wid and card.get("id") and card["id"] != wid):
+        count = _restucks(card, step, cutoff, row, reset_ts, times)
+    if count < lim:
+        return None
+    return {"count": count, "limit": lim, "ws": ws_name or wid, "worktree_id": wid, "card": card_key, "step": step,
+            "sha": ((row or {}).get("mr") or {}).get("sha"), "goal": (row or {}).get("goal")}
+
+
+def record_loop_hold(info, kind, text, key=None, ws=()):
+    """Record a loop-breaker hold in the diagnostic trail and autonomy.jsonl."""
+    slug = decisions.slug(kind or "") or "agent-stuck"
+    step_tok, step_h = diag.step_token(info.get("step") or "")
+    ev_fields: dict[str, Any] = {
+        "guard": "loop", "did": "held", "ping_kind": slug,
+        "ws_h": diag.h(info.get("ws") or info.get("worktree_id")),
+        "n": info["count"], "limit": info["limit"],
+    }
+    if step_tok:
+        ev_fields["step"] = step_tok
+    if step_h:
+        ev_fields["step_h"] = step_h
+    diag.event("guard", **ev_fields)
+    return audit({"act": "held", "why": "loop", "kind": slug, "step": info.get("step") or "",
+                  "count": info["count"], "limit": info["limit"], "ws": list(ws), "key": key, "text": text})
+
+
+def propose(kind, text, recs=None, s=None, full_send=None, *, ws=None, step=None, now=None):
     """The proposal for a question of this kind (text may end in an Options line), or None when it isn't one we
     propose for (an unknown kind, no options). full_send: the full-send model (scripts/fullsend.py) when the question is
     about a workspace in full send: it makes the pick, and a sure medium-risk answer is given for you (never a gate's)."""
@@ -349,9 +571,15 @@ def propose(kind, text, recs=None, s=None, full_send=None):
     recs = decisions.load() if recs is None else recs
     s = settings() if s is None else s
     counts, n = tally(kind, options, recs)
+    k = len(options)
+    if kind == "agent-stuck" and (loop := loop_state(kind, ws=ws, text=question, step=step, recs=recs, s=s, now=now)):
+        post = [(c + 1) / (n + k) for c in counts]
+        i = max(range(k), key=lambda j: (post[j], counts[j], -j))
+        msg = f"loop breaker: {loop['count']} re-stucks on {loop['step'] or 'step'} in 24h (limit {loop['limit']})"
+        return {"kind": kind, "choice": options[i], "index": i, "prob": round(post[i], 3), "tier": 3, "risk": risk(options[i]),
+                "provider": "history", "count": n, "agree": counts[i], "why": msg, "loop": loop}
     m = model_choice(question, options, notes(kind, question, recs), model=full_send)
     w = MODEL_WEIGHT if m else 0
-    k = len(options)
     # the past answers as a Dirichlet(1) posterior, with the model's pick worth w answers of its own
     post = [(c + 1 + (w * m["prob"] if m and i == m["index"] else w * (1 - m["prob"]) / (k - 1) if m else 0)) / (n + k + w)
             for i, c in enumerate(counts)]
@@ -385,10 +613,10 @@ def propose(kind, text, recs=None, s=None, full_send=None):
             "provider": m["provider"] if m else "history", "count": n, "agree": counts[i], "why": "; ".join(why)}
 
 
-def quiet_propose(kind, text, full_send=None):
+def quiet_propose(kind, text, full_send=None, *, ws=None, step=None):
     """propose() that never fails its caller: a ping still goes out, plain, when this breaks."""
     try:
-        return propose(kind, text, full_send=full_send)
+        return propose(kind, text, full_send=full_send, ws=ws, step=step)
     except Exception as e:
         print(f"autonomy: {e}", file=sys.stderr)
         return None
@@ -489,7 +717,7 @@ def undo(aid):
 
 BAR_MIN = 0.5  # the lowest written_bar `min` the setter takes: below it the writer is guessing
 BAR_BANDS = ((0.0, 0.5), (0.5, 0.7), (0.7, 0.8), (0.8, 0.9), (0.9, 1.0))  # the writer's confidence, as bar_bands reports agreement by it
-SET_FLAGS = ("--auto", "--gate", "--delivery", "--written-bar", "--repo", "--kinds", "--answers")  # what `set` reads
+SET_FLAGS = ("--auto", "--loop-limit", "--gate", "--delivery", "--written-bar", "--repo", "--kinds", "--answers")  # what `set` reads
 REPO_RE = re.compile(r"^[\w.-]+(?:/[\w.-]+)+$")  # owner/repo, or a GitLab group/subgroup/repo
 
 
@@ -572,7 +800,7 @@ def _bar_inputs(m, repo, kinds, answers):
     return m, repo, kinds, answers
 
 
-def _raw_settings():
+def _settings_for_bar_edit():
     """autonomy.json as written, every key kept: {} when there's none. ValueError when it can't be read as an object with a written_bar
     list, so a bar edit never replaces a file you're halfway through editing by hand."""
     f = STATE / "autonomy.json"
@@ -596,7 +824,7 @@ def set_written_bar(m, repo=None, kinds=None, answers=None):
     entry = {k: v for k, v in (("repo", repo), ("kinds", kinds), ("answers", answers)) if v is not None}
     scope = _bar_scope(entry)
     with settings_lock():
-        raw = _raw_settings()
+        raw = _settings_for_bar_edit()
         bars = list(raw.get("written_bar", []))
         same = [i for i, e in enumerate(bars) if _bar_valid(e) and _bar_scope(e) == scope]
         if m == "off" and not same:
@@ -678,9 +906,22 @@ def report(s=None):
     recent = [e for e in audit_log() if e.get("act") == "auto" and not e.get("cancelled")][-20:]
     delivery = [{"kind": k, "policy": delivery_policy(k), "default": DELIVERY_DEFAULTS.get(k, DELIVERY_DEFAULT)}
                 for k in delivery_kinds()]
-    return {"auto": s["auto"], "gate": s["gate"], "kinds": [{"kind": k, "eligible": k not in GATES, "opted": k in s["auto"] and k not in GATES,
-            **{f: cal.get(k, {}).get(f) for f in ("n", "right", "acc")}, "bands": cal.get(k, {}).get("bands")} for k in KINDS],
+    return {"auto": s["auto"], "gate": s["gate"], "loop_limit": s["loop_limit"],
+            "kinds": [{"kind": k, "eligible": k not in GATES, "opted": k in s["auto"] and k not in GATES,
+                       **{f: cal.get(k, {}).get(f) for f in ("n", "right", "acc")}, "bands": cal.get(k, {}).get("bands")} for k in KINDS],
             "candidates": candidates(cal, s), "recent": recent[::-1], "delivery": delivery} | written_bar_report(s)
+
+
+def _parse_loop_limit(lim_opt):
+    if lim_opt is None:
+        return None
+    try:
+        lim = int(lim_opt)
+    except ValueError:
+        lim = -1
+    if not 0 <= lim <= LOOP_MAX:
+        sys.exit(f"autonomy.py set --loop-limit: expected an integer from 0 to {LOOP_MAX}")
+    return lim
 
 
 def _cmd_set(opt):
@@ -691,6 +932,7 @@ def _cmd_set(opt):
         if kind not in KINDS or kind in GATES or on not in ("on", "off"):
             sys.exit(f"autonomy.py set --auto: one of {', '.join(k for k in KINDS if k not in GATES)}, then on|off")
     gate_val = max(0.0, min(1.0, float(gate_opt))) if gate_opt is not None else None
+    lim_val = _parse_loop_limit(opt("--loop-limit"))
     if delivery_updates:
         try:
             _validate_delivery(delivery_updates)
@@ -709,17 +951,22 @@ def _cmd_set(opt):
             set_written_bar(bar_opt, opt("--repo"), split["--kinds"], split["--answers"])
         except ValueError as e:
             sys.exit(f"autonomy.py set --written-bar: {e}")
-    if auto_updates or gate_val is not None:
+    if auto_updates or gate_val is not None or lim_val is not None:
         with settings_lock():
-            s = settings()
+            raw, cur = _raw_settings(), settings()
+            s = {k: v for k, v in (raw | cur).items() if k != "loop_limit"}
+            if _valid_limit(raw.get("loop_limit")) is not None:  # keep only a valid explicit override
+                s["loop_limit"] = cur["loop_limit"]
             for kind, on in auto_updates:
                 s["auto"] = sorted(set(s["auto"]) | {kind}) if on == "on" else [k for k in s["auto"] if k != kind]
             if gate_val is not None:
                 s["gate"] = gate_val
+            if lim_val is not None:
+                s["loop_limit"] = lim_val
             save_settings(s)
+            out = dict(settings())  # under the lock: a concurrent `set` can't swap in its values
     else:
-        s = settings()
-    out = dict(s)
+        out = dict(settings())
     if delivery_updates:
         try:
             out["delivery"] = set_delivery(delivery_updates)
@@ -734,7 +981,9 @@ def main():
     pos: list[str] = []
     it = iter(a)
     for x in it:
-        if x in ("--kind", "--gate", "--key"):
+        if x == "--loop-limit":
+            flags[x] = next(it, "")
+        elif x in ("--kind", "--gate", "--key"):
             flags[x] = next(it, None)
         elif x in ("--written-bar", "--repo", "--kinds", "--answers"):
             flags[x] = next(it, True)  # True: given with no value, a usage error rather than "any"
@@ -774,14 +1023,18 @@ def main():
             return print(json.dumps(log, indent=1))
         for e in log:
             when = time.strftime("%Y-%m-%d %H:%M", time.localtime(e["ts"]))
-            what = (f"auto {e['kind']}: {e['choice']} (P {e['prob']}){' UNDONE' if e.get('undone') else ''}" if e.get("act") == "auto"
-                    else f"held {e.get('kind')}: score {e.get('score')} < {e.get('threshold')}")
+            if e.get("act") == "auto":
+                what = f"auto {e['kind']}: {e['choice']} (P {e['prob']}){' UNDONE' if e.get('undone') else ''}"
+            elif e.get("why") == "loop":
+                what = f"held {e.get('kind')}: loop ({e.get('count')} >= {e.get('limit')} on {e.get('step') or '?'})"
+            else:
+                what = f"held {e.get('kind')}: score {e.get('score')} < {e.get('threshold')}"
             print(f"{when}  {e['id']}  {what}  {' '.join(str(e.get('text', '')).split())[:70]}")
     else:  # settings
         r = report()
         if opt("--json"):
             return print(json.dumps(r))
-        print(f"auto answers: {', '.join(r['auto']) or 'none'}   ping gate: {r['gate']}")
+        print(f"auto answers: {', '.join(r['auto']) or 'none'}   ping gate: {r['gate']}   loop limit: {r['loop_limit']}")
         for k in r["kinds"]:
             print(f"  {k['kind']:18} {'on ' if k['opted'] else 'off'}  {k['right'] or 0}/{k['n'] or 0} proposals right")
         print("ping delivery:")

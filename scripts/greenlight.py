@@ -5072,16 +5072,21 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
     q = None
     if reuse and reuse.get("acts"):
         q = {f: reuse[f] for f in ("options", "shown", "acts")} | {"text": f"{text}\nOptions: {' | '.join(reuse['shown'])}", "raw": text, "auto": None}
+        if reuse.get("loop_breaker"):
+            q["loop_breaker"] = True
+            q["loop_snapshot"] = reuse.get("loop_snapshot", {})
     elif not verbatim and not proactive and not (key or "").startswith("@undo:") and _full_send_of([*([key] if key and not key.startswith("@") else []), *ws]):
         try:  # before the lock: a model writes it
-            q = _mod("asks").compose(text, key, ws, kind, ask, auto_ok)
+            q = _mod("asks").compose(text, key, ws, kind, ask, auto_ok, never_auto=never_auto)
         except Exception as e:  # noqa: BLE001 - the caller's own question still goes out
             diag.event("ping", ping_kind=kind, op="compose", err=type(e).__name__)
     if q and never_auto:
         q = q | {"auto": None}
     with (STATE / "ping.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return _ping(text, key, ws, kind, proactive, ask, q)
+        if reuse and reuse.get("loop_breaker") and not _mod("asks").attempts_current(reuse.get("loop_snapshot", {})):
+            return None  # a failed action must not replace a newer diagnostic with its old choices
+        return _ping(text, key, ws, kind, proactive, ask, q, reuse=bool(reuse), never_auto=never_auto or verbatim)
 
 
 def _full_send_of(keys, *, generation=False):
@@ -5147,8 +5152,18 @@ def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta):
     ev = ({"text": q["text"], "raw": q["raw"]} | ({"key": key} if key else {}) | ({"ws": display_ws} if display_ws else {})
           | delivery_meta)
     conf = q.get("confidence")  # the writer's; none on a repeat of an earlier record's answers
-    rid = decisions_mod.asked(q["text"], "ping", key, decision_ws, kind, extra={f: q[f] for f in ("options", "shown", "acts", "raw")}
+    extra = {f: q[f] for f in ("options", "shown", "acts", "raw")} | ({"loop_breaker": True} if q.get("loop") or q.get("loop_breaker") else {})
+    if "loop_snapshot" in q:
+        extra["loop_snapshot"] = q["loop_snapshot"]
+    rid = decisions_mod.asked(q["text"], "ping", key, decision_ws, kind, extra=extra
                               | ({"confidence": conf, "sure": q.get("sure")} if conf is not None else {}))  # sure None too: this asking's own
+    if extra.get("loop_breaker"):
+        saved = next(r for r in decisions_mod.load() if r["id"] == rid)
+        ev["text"] = saved["question"] + "\nOptions: " + " | ".join(saved["shown"])
+    if q.get("loop"):
+        if any(e.get("record") == rid for e in outbox_events()):
+            return {"asked": rid}
+        _mod("autonomy").record_loop_hold(q["loop"], kind, q["raw"], key, display_ws)
     if q["auto"] is not None and q.get("kind") and decisions_mod.slug(next((r["kind"] for r in decisions_mod.load() if r["id"] == rid), "")) != q["kind"]:
         q = q | {"auto": None}  # the scan moved on while the model wrote: the record isn't the kind the bar and NEVER_AUTO saw
     if q["auto"] is not None:
@@ -5249,7 +5264,48 @@ def _deliver(ev, decision_ws, kind, prop, ask):
     return {"asked": rid} if rid or ask else None
 
 
-def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None):
+def _send_loop_hold(loop, q, text, key, display_ws, decision_ws, slug, kind, autonomy_mod, delivery_meta):
+    """Log the loop-breaker hold once and deliver the diagnostic ask with its actions (never auto-answered)."""
+    if q and q.get("loop") and q["loop"] != autonomy_mod.loop_state(slug, ws=decision_ws, text=text):
+        return None  # the loop changed while waiting for ping.lock, let the next tick ask from current state
+    # Quota may have changed since compose. Recheck under ping.lock without consuming the key on deferral.
+    diag_q = _mod("asks").diagnostic_ask(raw=text, loop=loop, ws=decision_ws)
+    if diag_q["defer"]:
+        return None
+    return _send_composed(diag_q, key, display_ws, decision_ws, kind, delivery_meta)
+
+
+def _loop_for_ping(prop, slug, key, decision_ws, text, reuse, never_auto, autonomy_mod, ask=False):
+    """Loop-breaker state for a ping (from `prop`, or directly for an `ask=True` stuck fork: autonomy.loop_applies)."""
+    if reuse or never_auto or (key or "").startswith("@undo:") or not autonomy_mod.loop_applies(text, ask):
+        return None
+    if (prop or {}).get("loop"):
+        return prop["loop"]
+    if slug == "agent-stuck":
+        return autonomy_mod.loop_state(slug, ws=decision_ws, text=text)
+    return None
+
+
+def _drop_looped_auto(q, slug, decision_ws, text, autonomy_mod):
+    """q without its auto answer when the step started looping while the model wrote it (checked under ping.lock): a
+    question with answers of its own (Push it) is never answered for you on a looping step."""
+    if q.get("auto") is not None and slug == "agent-stuck" and autonomy_mod.loop_state(slug, ws=decision_ws, text=text):
+        return q | {"auto": None}
+    return q
+
+
+def _checked_loop(prop, q, *args):
+    """Keep the original question manual when history is unavailable."""
+    try:
+        loop = _loop_for_ping(prop, *args)
+        if not loop and (prop or {}).get("loop"):
+            return None, None, None  # custom options, even if composed before the loop started
+        return loop, prop, q
+    except OSError:
+        return None, None, None
+
+
+def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, *, reuse=False, never_auto=False):
     """ws: the workspaces (names) it's about; a workspace key counts as one. The app lifts their hexes until it's answered.
     kind: the sort of question, for the decision record (decisions.py); guessed from the key or the lifecycle step when not given.
     A kind autonomy.py knows gets its proposal (tier 1: answered for you and returned as {"auto": option, "id": audit id};
@@ -5279,10 +5335,15 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None):
     ping_kind = _outbox_kind(kind, key, decision_ws, text, decisions_mod, resolved=eff_kind)
     diag.event("ping", ping_kind=ping_kind, ws_n=len(ws or ()), proactive=proactive, ask=ask, delivery=policy)
     delivery_meta = {"delivery": policy, "ping_kind": ping_kind} | ({"kind": eff_kind} if eff_kind else {})
-    if q and (ask or not slug):
-        return _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta)
+    if q and (q.get("loop") or ask or not slug):
+        if loop := (q.get("loop") or (_loop_for_ping(None, slug, key, decision_ws, text, reuse, never_auto, autonomy_mod, ask) if q.get("auto") is not None else None)):
+            return _send_loop_hold(loop, q if q.get("loop") else None, text, key, display_ws, decision_ws, slug, kind, autonomy_mod, delivery_meta)
+        return _send_composed(_drop_looped_auto(q, eff_kind, decision_ws, text, autonomy_mod), key, display_ws, decision_ws, kind, delivery_meta)
     fs = _full_send_of(decision_ws, generation=True) if slug and not ask else None
-    prop = None if ask or not slug else autonomy_mod.quiet_propose(slug, text, full_send=fs and fs[1])
+    prop = None if ask or not slug else autonomy_mod.quiet_propose(slug, text, full_send=fs and fs[1], ws=decision_ws)
+    loop, prop, q = _checked_loop(prop, q, slug, key, decision_ws, text, reuse, never_auto, autonomy_mod, ask)
+    if loop:
+        return _send_loop_hold(loop, q, text, key, display_ws, decision_ws, slug, kind, autonomy_mod, delivery_meta)
     ev = {"text": text} | ({"key": key} if key else {}) | ({"ws": display_ws} if display_ws else {}) | delivery_meta
     if prop and prop["tier"] == 1:
         if done := _answer_for_you(ev, prop, fs, slug, kind, decision_ws):
@@ -5350,9 +5411,8 @@ def resolve(key, why):
     _ensure_state_dir()
     with (STATE / "ping.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        outbox({"resolve": key, "why": why})
-        _mod("decisions").quiet("resolve", key, why)
-        pinged({k: t for k, t in pinged().items() if k != key})
+        keys = _mod("decisions").resolve(key, why, lambda delivered: outbox({"resolve": delivered, "why": why}))
+        pinged({k: t for k, t in pinged().items() if k not in keys})
 
 
 def grouped_moot(names, asked, rows):

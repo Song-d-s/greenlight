@@ -178,6 +178,39 @@ def is_open(r):
     return r["answer"] is None and not r["closed"]
 
 
+def _same_ping(old, new):
+    if old.get("workspaces") != new.get("workspaces"):
+        return False
+    if any(old.get(f) != new.get(f) for f in FIELDS):
+        return False
+    if new.get("loop_snapshot"):
+        # Retry wording and delivery keys can change while the same diagnostic is open.
+        return all(old.get(f) == new.get(f) for f in ("kind", "loop_snapshot"))
+    return old["key"] == new["key"] and old["question"] == new["question"] and old["options"] == new["options"]
+
+
+def _owns_key(rec, key):
+    return rec["key"] == key or key in rec.get("loop_keys", ())
+
+
+def _reuse_loop(recs, rec, key):
+    if key and not _owns_key(rec, key):
+        for other in recs:
+            if other["via"] == "ping" and is_open(other) and _owns_key(other, key):
+                other["closed"] = "superseded"
+        rec.setdefault("loop_keys", []).append(key)
+        # fork_record searches newest first, including closed records on the acquired key.
+        recs.remove(rec)
+        recs.append(rec)
+    return rec["id"]
+
+
+def _new_attempt(old, new):
+    before, after = old.get("loop_snapshot"), new.get("loop_snapshot")
+    return (before and after and old.get("worktree_id") and old["worktree_id"] == new.get("worktree_id")
+            and any(before.get(k) != after.get(k) for k in ("attempts", "failed")))
+
+
 def asked(text, via="ping", key=None, ws=(), kind=None, chat=None, proposal=None, infer_ws=True, extra=None):
     """Greenlight asked something. Returns the record's id. A newer ping on the same key supersedes the open one;
     chat questions remain independently answerable. The same open ping asked again isn't recorded twice.
@@ -187,8 +220,9 @@ def asked(text, via="ping", key=None, ws=(), kind=None, chat=None, proposal=None
         for r in recs:
             if not is_open(r) or r["via"] != via:
                 continue
-            if via == "ping" and r["question"] == rec["question"] and r["key"] == key and r["options"] == rec["options"] and \
-                    all(r.get(f) == rec.get(f) for f in FIELDS) and r.get("workspaces") == rec.get("workspaces"):
+            if via == "ping" and _same_ping(r, rec):
+                if rec.get("loop_snapshot"):
+                    return _reuse_loop(recs, r, key)  # keep the actions and labels the user actually saw
                 r["kind"] = rec["kind"]
                 # this asking's answers and writer's confidence, which run_answers and the audit read; raw stays the first caller's,
                 # which orchestrate._open_question_matches compares (asks.write_for asks again with the written text)
@@ -198,8 +232,11 @@ def asked(text, via="ping", key=None, ws=(), kind=None, chat=None, proposal=None
                 else:
                     r.pop("proposal", None)
                 return r["id"]
-            if via == "ping" and ((key and r["key"] == key) or (key is None and r["key"] is None and r["question"] == rec["question"])):
+            if via == "ping" and (_new_attempt(r, rec) or (key and _owns_key(r, key)) or (key is None and r["key"] is None and r["question"] == rec["question"])):
                 r["closed"] = "superseded"
+        # Inbox replies quote the question alone. Leave the original quote bound to its record.
+        if rec.get("loop_breaker") and any(r["question"] == rec["question"] for r in recs):
+            rec["question"] += f'\n\nDiagnostic {rec["id"]}'
         recs.append(rec)
     return rec["id"]
 
@@ -284,6 +321,20 @@ def _said(act):
     return f"{act['label']}: {act['does']}" if act.get("does") else f"{act['label']}: noted."
 
 
+def _stale_diagnostic(rec):
+    """Chief has no run_answers tick to validate the diagnostic before an answer resets the budget."""
+    if not rec.get("loop_breaker"):
+        return None
+    import asks  # noqa: PLC0415
+    try:
+        asks._still_current({"id": rec.get("worktree_id"), "branch": rec.get("branch"), "goal": rec.get("goal"),
+                             "next": {"step": rec.get("step")}, "mr": {"sha": rec.get("sha")},
+                             "_loop_snapshot": rec.get("loop_snapshot", {})})
+    except asks.StaleAnswer as exc:
+        return str(exc)
+    return None
+
+
 def deliver(message):
     """The app's answer to a ping, recorded before any chat turn so the dashboard hears at once what became of it:
     {"did": "tick", "said", "agent"}: the tick carries it out, due now (agent: an agent gets work from it); {"did": "chief"}: Chief
@@ -304,6 +355,8 @@ def deliver(message):
         if r["answer"] is None and r["closed"]:
             return {"did": "stale", "why": str(r["closed"]).removeprefix("resolved: ")}
         tick = asks.by_tick(_pick(dict(r), answer)) and microtick.orchestrator_enabled()
+        if not tick and (why := _stale_diagnostic(r)):
+            return {"did": "stale", "why": why}
         if r["answer"] is None:  # else a retry of what's recorded: it stands, and runs once (run_answers claims it)
             settle(r, answer, via, now=tick)
         act = asks.chosen(r)
@@ -312,7 +365,7 @@ def deliver(message):
     with contextlib.suppress(Exception):
         import auto  # noqa: PLC0415
         auto.drain_microticks()  # the tick that carries it out starts now, not at the next minute's timer
-    return {"did": "tick", "id": r["id"], "said": _said(act), "agent": act["id"] in ("tell", "fix", "verify")}
+    return {"did": "tick", "id": r["id"], "said": _said(act), "agent": act["id"] in ("tell", "fix", "verify", "fresh")}
 
 
 def tick_answer(message):
@@ -350,6 +403,8 @@ def heard(message, chat=None):
             continue
         with book() as recs:
             if hit := _quoted(message, prefix, recs):
+                if _stale_diagnostic(hit[0]):
+                    return None
                 late = not is_open(hit[0])
                 settle(hit[0], hit[1], via)
                 if late and hit[0].get("acts"):  # closed before you answered: Chief weighs it, the tick never carries it out
@@ -448,12 +503,20 @@ def calibrate(recs=None):
     return out
 
 
-def resolve(key, why):
-    """The question on this key no longer applies (greenlight.py resolve): close it unanswered."""
+def resolve(key, why, withdraw=None):
+    """Close a shared question under the answer lock. A failed withdrawal leaves its keys open for retry."""
+    keys = {key}
     with book() as recs:
         for r in recs:
-            if is_open(r) and r["key"] == key:
+            if "key" in r and "answer" in r and "closed" in r and is_open(r) and _owns_key(r, key):
                 r["closed"] = f"resolved: {why}"
+                keys.update(r.get("loop_keys", ()))
+                if r["key"]:
+                    keys.add(r["key"])
+        if withdraw:
+            for delivered in keys:
+                withdraw(delivered)
+    return keys
 
 
 def forget_chat(chat=None):
