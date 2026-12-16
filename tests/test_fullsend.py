@@ -4049,6 +4049,28 @@ def _tick(r):
     orchestrate.phase_me([r], {})
 
 
+def test_codex_push_reply_cannot_erase_a_live_command_request(rewritten, monkeypatch):
+    r, _, _ = rewritten
+    scan = _native(r, monkeypatch)
+    live = orchestrate.live_worktree(r)
+    overlay = greenlight.agent_overlay
+
+    def with_request(row, terms):
+        ask = greenlight.ade_common.prompt_ask(CODEX_RUN)
+        live["agents"][0]["asking"] = row["agent"]["asking"] = ask
+        overlay(row, terms)
+
+    monkeypatch.setattr(greenlight, "agent_overlay", with_request)
+    scan(prior=CODEX_RUN)
+    assert r["agent"]["asking"]["kind"] == "command" and r["next"]["owner"] == "me"
+    assert r["agent"]["asking"]["cmd"] == "git push --force-with-lease"
+    assert "git push --force-with-lease" in r["next"]["action"]
+
+    scan(["• Which branch should I use?", "", "› "], prior=CODEX_RUN)
+    assert r["agent"]["asking"]["text"] == "Which branch should I use?"
+    assert "git push" not in r["next"]["action"]
+
+
 @pytest.mark.parametrize("box", list(CODEX_BOXES))
 @pytest.mark.parametrize("park", [False, True])
 @pytest.mark.parametrize("reply", CODEX_REPLIES)
