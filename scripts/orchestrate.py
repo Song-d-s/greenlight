@@ -269,11 +269,27 @@ def _active_agents(live):
     return [a for a in live.get("agents") or [] if a.get("state") in ("working", "waiting")]
 
 
+def _same_push_reply(scanned, agent, seen):
+    """Only the same idle Codex turn may yield to its publish worker."""
+    return (agent.get("state") in ("waiting", "done") and agent.get("agentType") == "codex"
+            and agent.get("createdAt") and agent["createdAt"] == scanned.get("created")
+            and not agent.get("asking") and not agent.get("external")
+            and seen.get("state") == "waiting_for_user" and seen.get("idle_prompt")
+            and not seen.get("ask") and seen.get("reply") == scanned["said"])
+
+
 def active_agent_blocks(live, r, rate_limit_handoff=False):
     active = _active_agents(live)
     scanned = r.get("agent") or {}
     if not rate_limit_handoff and scanned.get("state") != "done":
         return bool(active)
+    publishing = r.get("_publish_reply") and not rate_limit_handoff
+    if publishing:  # the shortcut hint can make native inventory call the waiting pane done
+        matches = [a for a in live.get("agents") or [] if a.get("paneKey") == scanned.get("pane_key")]
+        if len(matches) != 1:
+            return True  # a fresh scan can reconsider a closed or replaced pane
+        if matches[0] not in active:
+            active.append(matches[0])
     if not active:
         return False
     try:
@@ -291,6 +307,10 @@ def active_agent_blocks(live, r, rate_limit_handoff=False):
             return True
         if not seen or seen.get("prob", 0) < greenlight.SURE:
             return True
+        if publishing and pane == scanned.get("pane_key"):
+            if not _same_push_reply(scanned, a, seen):
+                return True
+            continue
         expected = "rate_limited" if rate_limit_handoff and pane == scanned.get("pane_key") else "finished"
         if seen.get("state") == expected and (expected == "rate_limited" or seen.get("idle_prompt")):
             continue
@@ -1181,6 +1201,8 @@ def _launch_guard(r):
             return "rejected: review changed before launch"
         if left_it(r.get("_retry_verdict")):
             return "rejected: retry authorization withdrawn"
+        if (step := r.get("_publish_from")) and parked({**r, **step}, {}, ws_state.decision_records()):
+            return "rejected: publication authorization withdrawn"  # your answer to the row's own question meanwhile
     except Exception as exc:
         _failed_preflight_read(r, exc)
         return "rejected: could not confirm launch authorization"
@@ -1934,7 +1956,8 @@ def parked(r, cards, records):
     if not (v.get("done") and v.get("choice") == FORK[-1]):
         return False
     answered = fork_answer(v, records)
-    return not (answered and answered.get("choice") == 0) and not stale_for_full_send(r, v, answered)
+    return (not (answered and answered.get("choice") == 0) and not stale_for_full_send(r, v, answered)
+            and not publish_unparks(r, card, records))
 
 
 def plan_tick(rows, cards, judge=True, peers=None):
@@ -2093,7 +2116,7 @@ def _plan_agent(r, card, nxt, n, limit, limit_why, judge, records, generation):
     if pending := next((d for d in card["dispatches"] if d.get("pending")), None):
         return _plan_pending_interrupted(r, card, pending), False, records
     waiting = generation and parked(r, {r["card"]: card}, records or [])
-    recovery = _recover_local(r, card) if generation and not waiting else None
+    recovery = (waiting_publish(r, card, parked_row=True) if waiting else _recover_local(r, card)) if generation else None
     if not waiting and (ci_act := ci_intel.gate(r, card)):
         if recovery and recovery.get("local_hold"):
             return recovery, False, records
@@ -2166,6 +2189,11 @@ def plan(rows, cards, judge=True):
             continue
         if nxt["owner"] != "agent":
             res, records = _plan_nonagent(r, card, nxt, records)
+            if res is None and generation and nxt["owner"] == "me" and (_agent_waits(r) or "asked" in nxt):
+                # its question only: the push follows once the row is its step's again; a parked row's is yours alone, also
+                # when its agent's reply made it yours before asking_holds could mark it parked
+                records = ws_state.decision_records() if records is None else records
+                res = waiting_publish(r, card, "asked" in nxt or parked(r, cards, records))
             if res is not None:
                 act(**res)
         else:
@@ -2867,7 +2895,7 @@ def phase_me(rows, cards):
             (greenlight.STATE / "me-pings" / ws_state.safe(r["id"])).unlink(missing_ok=True)
             (greenlight.STATE / "me-pings" / (ws_state.safe(r["id"]) + ".generated")).unlink(missing_ok=True)
             continue
-        if me_ping_skipped(r):
+        if me_ping_skipped(r) or _publish_instead(r, cards, live_snapshot):
             continue
         marker, marker_file, already_sent = _me_marker(r, cards)
         generated_file = marker_file.with_name(marker_file.name + ".generated")
@@ -3214,7 +3242,10 @@ def _check_dispatch_newly_linked(r, name, live):
     return None
 
 
-def _recover_local(r, card):
+def _recover_local(r, card, ask=False):
+    """What to do with local work the PR doesn't have: a push dispatch, a hold (its question), a skip, or None.
+    ask: its agent waits on you or its row is parked: only your "Push it" launches; a push Full send would make by itself is
+    asked about instead (issue 665)."""
     mr = r.get("mr") or {}
     if (not fullsend.is_member(r) or mr.get("role") != "author" or not mr.get("sha")
             or r["next"]["step"] not in ("ci_green", "no_conflicts", "reviewed", "verified", "threads")):
@@ -3231,7 +3262,7 @@ def _recover_local(r, card):
     if sent and time.time() - sent[0].get("ts", 0) < 120:
         return {"do": "skip", "why": "recent push still settling"}
     if fullsend.left_local(r, head, status):
-        return {"do": "skip", "why": "you left this local work"}
+        return {"do": "skip", "why": "you left this local work", "left": status}
     # A moved target earns a fresh audit, within the attempt limit. A worker out of quota before it worked is refunded
     # (once judged, only the quota mark failed_dispatches left on it says so).
     spent = [d for d in card["dispatches"] if str(d.get("sig") or "").startswith(situation + ":")
@@ -3239,14 +3270,121 @@ def _recover_local(r, card):
     here = any(d.get("sig") == token for d in spent)
     tried, ok = len(spent), bool(head) and may_push(r) and not held(r)
     fresh = ok and not here and tried < MAX_AUTO_ATTEMPTS
-    if fresh and status == "ahead":
-        return None if open_question(r) else {"do": "dispatch", "sig": token, "publish": head, "fast_forward": True}
     key = fullsend.hold_key(r, head, status) + (f":{tried}" if tried else "")  # each push that didn't land is asked about afresh
+    if ok and fresh and not ask and status == "ahead":
+        return None if open_question(r) else {"do": "dispatch", "sig": token, "publish": head, "fast_forward": True}
     yes = fullsend.push_approval(r, head) if status == "diverged" else None
-    if ok and status == "diverged" and (yes["key"] == key and yes.get("choice") == 0 if yes else fresh) and fullsend.rebase_matches(r, head, target):
+    if ok and status == "diverged" and (yes["key"] == key and yes.get("choice") == 0 if yes else fresh and not ask) and fullsend.rebase_matches(r, head, target):
         # an unanswered question goes to the step's worker, who asks it again before anything is published
         return None if open_question(r) else {"do": "dispatch", "sig": token, "publish": head}
-    return {"do": "skip", "why": LOCAL_HOLDS[status], "local_hold": key, "hold": {"status": status, "head": head, "tried": tried}}
+    waiting = ask and fresh and not yes and (status == "ahead" or fullsend.rebase_matches(r, head, target))
+    return {"do": "skip", "why": LOCAL_HOLDS[status], "local_hold": key, "hold": {"status": status, "head": head, "tried": tried, "waiting": waiting}}
+
+
+def waiting_publish(r, card, parked_row=False):
+    """Issue 665: while a Full send row's agent waits (not works) on you, or its row is parked, the question about its
+    rewritten or unpushed branch still goes out: the push gate reads only that one. On a parked row only your own answer
+    counts (never_auto): your "Push it" on a rewritten branch then un-parks it (publish_unparks) and its step's plan
+    launches the push. Else None."""
+    if (r.get("agent") or {}).get("state") == "working" or not (a := _recover_local(r, card, ask=True)):
+        return None
+    if not (a.get("local_hold") and a["hold"]["status"] in ("diverged", "ahead")):
+        return None
+    return {**a, "hold": {**a["hold"], "human": True}} if parked_row else a
+
+
+def publish_unparks(r, card, records=None):
+    """Your own "Push it" on the publish question for this rewritten head, answered after your every answer to the row's
+    own question and with no re-ask of it (an undone automatic answer) newer than it: the row no longer waits on that
+    question, so the push it approved launches and its gate takes it while it runs. The next attempt needs its own yes
+    (_recover_local matches the attempt's key). A model's yes never overrides your stop; a re-review hold stays its own.
+    Reads the decisions afresh, after the Git checks, so a withdrawal meanwhile counts. records: unused (callers' snapshot)."""
+    v = (card.get("forks") or {}).get(sig(r)) if r.get("card") and fullsend.is_member(r) else None
+    if not v or fullsend.relation(r) != "diverged":
+        return False
+    import local_gates  # noqa: PLC0415
+    yes = fullsend.push_approval(r, local_gates.head_sha(r["path"]))
+    if not yes or yes.get("answer_via") not in greenlight.decisions.REPLY:
+        return False
+    fresh, at = ws_state.decision_records(), yes.get("answered") or 0
+    rec = fork_record(v, fresh) or {}
+    if str(rec.get("key") or "").startswith("@undo:") and rec.get("answered") is None and (rec.get("ts") or 0) >= at:
+        return False  # its question was asked again at or after your yes: yours to answer first
+    ans = fork_answer(v, fresh)
+    return not ans or at > (ans.get("answered") or 0)
+
+
+def _agent_waits(r):
+    """Its agent stopped on you: a prompt, or a reply that asks something (not one at work)."""
+    ag = r.get("agent") or {}
+    return ag.get("state") != "working" and (ag.get("state") == "waiting" or bool(ag.get("asking")))
+
+
+def _live_prompt(r):
+    """Its agent waits on a prompt in its terminal (a picker, a permission), not a reply it ended its turn on."""
+    ag = r.get("agent") or {}
+    return ag.get("state") == "waiting" and (ag.get("asking") or {}).get("kind") != "reply"
+
+
+def _flat(x):
+    """One line, without the "Next: none" footer: a stored question is flattened, a reply isn't."""
+    return re.sub(r"\s*Next: none$", "", " ".join(str(x or "").split())).strip()
+
+
+def _waits_on_push(r):
+    """Its agent stopped on you only to ask whether to push: read from what it shows now (its prompt, else the reply it
+    ended on), and the saved question only when neither is there. Both are flattened alike and read as the scan reads them
+    (greenlight.push_only): a thank-you after the question is no other question, anything else after it may be."""
+    if not _agent_waits(r):
+        return False
+    ag = r["agent"]
+    said = "" if _live_prompt(r) and ag.get("asking") else (ag.get("said") or ag.get("last") or "")
+    q = _flat(greenlight.prompt_text(ag) or greenlight.ask_para(said) or _own_saved_ask(r)).lstrip("…")
+    return bool(q) and greenlight.push_only(q, _flat(said))
+
+
+def _own_saved_ask(r):
+    """The saved question, only when this agent's session asked it: a later session (a replacement) or another one beside
+    it may be waiting on something else entirely, which keeps its own ping."""
+    rec, created = greenlight.asked().get(r.get("id")) or {}, (r.get("agent") or {}).get("created")
+    if not rec or created is None or rec.get("by") != created:  # a question saved with no session proves no one's
+        return ""
+    return rec.get("q") or ""
+
+
+def _close_waiting_ping(r):
+    """Close the agent-waiting ping phase_me sent for this row, never another question asked under its id, and forget that
+    it was sent, so a prompt that needs you later is pinged again."""
+    if any(d.get("key") == r["id"] and d.get("kind") == "agent-waiting" and greenlight.decisions.is_open(d)
+           for d in greenlight.decisions.load()):
+        greenlight.resolve(r["id"], "superseded by the publish question")
+        for name in (ws_state.safe(r["id"]), ws_state.safe(r["id"]) + ".generated"):
+            (greenlight.STATE / "me-pings" / name).unlink(missing_ok=True)
+
+
+def _publish_instead(r, cards, live_snapshot):
+    """phase_me: a waiting agent's push question goes out as the publish question (the one the gate reads), and the
+    agent-waiting ping about it closes. Your answer stands for the agent's too: after "Leave it", or "Push it" over a reply
+    on an agent's step (the next scan hands it back), nothing is asked again; nor while a push you approved settles. A
+    live prompt, a reply on a step no agent owns, or a push Full send sent by itself that asks again keep their ping.
+    True: no other ping this tick."""
+    if not (r.get("card") and fullsend.generation(r) and _waits_on_push(r) and _me_live_ok(r, live_snapshot)):
+        return False
+    a = _recover_local(r, cards.get(r["card"]) or ws_state.load(r["card"]), ask=True)
+    status = (a["hold"]["status"] if a.get("local_hold") else a.get("left")) if a else None
+    if not a or status and status not in ("diverged", "ahead"):
+        return False  # a question about uncommitted changes or a halfway rebase never answers a push question
+    import local_gates  # noqa: PLC0415
+    approved = bool(fullsend.push_approval(r, local_gates.head_sha(r["path"])))
+    if a["do"] == "skip" and not a.get("local_hold") and not a.get("left") and not (approved and not _live_prompt(r)):
+        return False  # a push still settling: only one you approved over a reply is answered already
+    if a["do"] == "dispatch" and (_live_prompt(r) or r["next"].get("held_from") != "agent"):
+        return False
+    if a.get("local_hold"):
+        human = parked(r, cards, ws_state.decision_records())  # only your own answer un-parks it: no model answers for you
+        _ask_local_hold(r, {**a, "hold": {**a["hold"], "human": True}} if human else a)
+    _close_waiting_ping(r)
+    return True
 
 
 LOCAL_HOLDS = {"diverged": "Push the local branch? It and the PR have diverged", "ahead": "Push the commits made here? The PR doesn't have them yet", "dirty": "Commit or undo the uncommitted changes in its worktree",
@@ -3260,10 +3398,11 @@ def _ask_local_hold(r, a):
         return
     blocked = ("The goal says hold." if held(r) else "" if may_push(r) else "The goal says hold or parked."
                if fullsend.is_member(r) and greenlight.publish_stop(r) else "This repo's Auto-run is set to stop before a push.")
-    text = fullsend.hold_question(r, a["hold"]["status"], a["hold"]["head"], a["hold"]["tried"], blocked)
+    text = fullsend.hold_question(r, a["hold"]["status"], a["hold"]["head"], a["hold"]["tried"], blocked, a["hold"].get("waiting", False))
     for old in [k for k in open_keys if k.startswith(f"@stuck:{r['card']}:publish@")]:
         greenlight.resolve(old, "its local work changed")
-    greenlight.ping(text, key=a["local_hold"], ws=[r["id"]], kind="agent-stuck", ask=True, auto_ok=True)
+    human = bool(a["hold"].get("human"))  # a parked row: only your own answer un-parks it, so no model answers for you
+    greenlight.ping(text, key=a["local_hold"], ws=[r["id"]], kind="agent-stuck", ask=True, auto_ok=not human, never_auto=human)
     diag.event("guard", guard="recovery", did="ask")
 
 
@@ -3425,6 +3564,10 @@ def _act_dispatch_or_fork(r, name, a, key, ref, cards, snapshot, peers):
     if v and v.get("done"):
         said = "you left it" if v.get("provider") == "user" or a.get("left") else "waiting on your answer"
         return [f"left {name}: {said} ({a.get('why')})"] if v.get("choice") == FORK[-1] else []
+    ag = r.get("agent") or {}
+    if (a.get("publish") and ag.get("type") == "codex" and ag.get("pane_key") and ag.get("said") and not ag.get("asking")
+            and greenlight.push_only(greenlight.ask_para(ag["said"]), ag["said"])):
+        r = {**r, "_publish_reply": True}  # applies at preflight and again immediately before launch
     live, current, err_out = _preflight_dispatch(r, name, v, snapshot, rate_limit_handoff)
     if err_out:
         return err_out
@@ -3451,7 +3594,7 @@ def _act_dispatch_or_fork(r, name, a, key, ref, cards, snapshot, peers):
         if _recover_local(r, card) != planned or parked(r, {key: card}, ws_state.decision_records()):
             return [f"left {name}: local publication evidence changed"]
         field = "_publish_head" if a.get("fast_forward") else "_publish_rebase"
-        r = {**as_push_turn(r, 1), field: a["publish"]}
+        r = {**as_push_turn(r, 1), field: a["publish"], "_publish_from": {"next": r["next"], "mr": r["mr"]}}
         return _launch_and_record_dispatch(r, name, a, key, ref, card, first, handoff, v, rate_limit_handoff, None, [], supersede_peers, peers)
     r, gate, tryout_failed, early = _prepare_verified_turn(r, name, key, ref, v)
     if early:

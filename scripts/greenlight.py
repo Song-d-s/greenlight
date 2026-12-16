@@ -3369,12 +3369,21 @@ PUSH_ASK_RE = re.compile(r"(?P<lead>.*[.!:]\s+)?(?:Waiting for confirmation to p
                          r"(?: (?:it|this|these commits|the commits|the changes|the branch|the rebased branch))?(?: now)?\?)", re.I | re.S)
 
 
+# all a reply may say after its push question: a thank-you, nothing that could be another request
+SIGN_OFF_RE = re.compile(r"(?:thanks|thank you|cheers)(?: (?:again|so much|for (?:your|the) (?:help|input|patience|time|review)"
+                         r"(?: earlier)?))?[.!]*", re.I)
+
+
 def push_only(question, said=""):
-    """The question, and the reply it ends, ask nothing but push approval (Full send gives that)."""
-    question = re.sub(r"\s+Next: none$", "", (question or "").strip()).strip()  # a stored question is flattened
+    """The question, and the reply it ends (or comes before a bare thank-you in), ask nothing but push approval (Full send
+    gives that). Read flattened, so the scan and the ping read a reply alike."""
+    question, said = (re.sub(r"\s*Next: none$", "", " ".join(str(x or "").split())).strip() for x in (question, said))
     ask = PUSH_ASK_RE.fullmatch(question)
-    rest = [(said or "").removesuffix(question).strip(), (ask["lead"] or "").strip() if ask else ""]
-    return bool(ask) and not any(LEAD_ASKS_RE.search(x) or DIRECTIVE_RE.search(x) for x in rest)
+    at = said.rfind(question) if question else -1
+    before, after = (said[:at].strip(), said[at + len(question):].strip()) if at >= 0 else (said, "")
+    rest = [before, (ask["lead"] or "").strip() if ask else ""]
+    return (bool(ask) and not any(LEAD_ASKS_RE.search(x) or DIRECTIVE_RE.search(x) for x in rest)
+            and (not after or bool(SIGN_OFF_RE.fullmatch(after))))
 
 
 def _full_send_push_question(ws, question):
@@ -3390,8 +3399,8 @@ def _full_send_push_question(ws, question):
     key = (fullsend.entry(ws) or {}).get("card")
     if not key:
         return False
-    plan = orchestrate._recover_local(ws, ws_state.load(key))
-    return bool(plan and plan.get("publish") and not (plan.get("fast_forward") and "rebased history" in question.lower()))
+    plan = orchestrate._recover_local({**ws, "card": key}, ws_state.load(key))  # a scan keys its rows after this overlay
+    return bool(plan and plan.get("publish") and not (plan.get("fast_forward") and "rebased history" in " ".join(question.lower().split())))
 
 
 def _rebase_question(row, terminals):
@@ -3483,6 +3492,9 @@ def screen(ws, terminals):
                 and _completed_handoff(ws, visible)):  # an empty box, or Codex's placeholder in it
             seen["state"] = "finished"
         seen["idle_prompt"] = bool(idle_prompt)
+        if agent_type == "codex" and idle_prompt and not seen.get("ask"):
+            # the ADE keeps no transcript for Codex: the reply it ended its turn on is its last message on screen
+            seen["reply"] = "\n".join(x.strip().removeprefix("• ") for x in _final_message(ws["agent"], visible)).strip()
         if len(visible) >= 2:
             completed = re.match(r"^(?:I )?(?:Done|Fixed|Added|Updated|Implemented|Completed|Resolved|Built|Verified|Repaired|Refactored|Wrote|Ran|Finished|Changes complete|Tests passed|"
                                  r"(?:The (?:fix|changes|work|task)|Everything) (?:is|are) (?:in place|done|complete|ready))\b", visible[-2].strip(), re.I)
@@ -3775,11 +3787,13 @@ def _waiting_agent(ws, state):
     return True
 
 
-def _wait_at_prompt(ws):
+def _wait_at_prompt(ws, keep=False):
+    """keep: a push ask never replaces a real question saved earlier (as _hold_reply's)."""
     ag = ws["agent"]
     ag["state"] = "waiting"
     ws["next"].update(owner="me", action=waiting_action(ag, f" in {ag['terminal']}") + _diverged_note(ws))
-    remember_ask(ws.get("id"), prompt_text(ag) or ag.get("last") or "", **_born(ag))
+    if not keep:
+        remember_ask(ws.get("id"), prompt_text(ag) or ag.get("last") or "", **_born(ag))
 
 
 def _interruption_action(ag, state):
@@ -3856,18 +3870,23 @@ def _dispatch_step(ws, state, idle, at_prompt=False):
 
 def _wait_on_screen(ws, at_prompt):
     ag = ws["agent"]
-    if ag["state"] == "done" and not ag.get("asking") and (q := ask_para(ag.get("said"))):
-        if at_prompt and _full_send_push_question(ws, q):
+    if at_prompt and ag["state"] == "done" and not ag.get("asking") and (q := ask_para(ag.get("said"))):
+        # its empty box shows the reply is what it waits on (else a prompt no reader names is, not the reply above it)
+        if _full_send_push_question(ws, q):
             return
         reply_asking(ag, q)  # the screen, not reply_ask, saw its reply ask: same ask, so the dashboard holds it too
-    _wait_at_prompt(ws)
+        ws["next"]["held_from"] = ws["next"].get("owner")  # the step it hands back to, as _hold_reply's
+    import orchestrate  # noqa: PLC0415
+    saving = prompt_text(ag) or ag.get("last") or ""  # what _wait_at_prompt would save over an unanswered question
+    push = push_only(saving) or push_only(ask_para(saving), saving)  # whole, or its asking paragraph (a thank-you after it)
+    _wait_at_prompt(ws, keep=push and bool(orchestrate.open_question(ws)))
 
 
 def _hold_reply(ws, q):
     """Nothing dispatches over a reply's question: the next worker wouldn't know what was asked."""
     ag = ws["agent"]
     reply_asking(ag, q)
-    ws["next"].update(owner="me", action=waiting_action(ag))
+    ws["next"].update(owner="me", action=waiting_action(ag), held_from=ws["next"].get("owner"))  # the step it hands back to
     import orchestrate  # noqa: PLC0415
     if not (push_only(q) and orchestrate.open_question(ws)):  # a push ask never replaces a real question saved earlier
         remember_ask(ws.get("id"), prompt_text(ag), **_born(ag))
@@ -3902,6 +3921,11 @@ def agent_overlay(ws, terminals):
     state = seen["state"] if seen and seen["prob"] >= SURE else None
     if state == "working" and seen.get("provider") != "local" and not seen.get("spinner") and _verdict_in_session(ws):
         state = None  # its verdict is in for this head: a model's "working" alone (no spinner, shells) doesn't hold the next step
+    if (ag["state"] in ("waiting", "done") and nxt["owner"] == "agent" and state == "waiting_for_user" and seen.get("reply")
+            and not seen.get("ask") and not ag.get("asking") and not ag.get("said")):
+        # Native inventory drops blank lines and can call the same Codex reply waiting or done. Recover it so a
+        # push question in it is a reply's, and your "Push it" hands the step back like a structured reply's (issue 665)
+        ag.update(state="done", said=seen["reply"], last=seen["reply"][-400:])
     if ag["state"] == "waiting" and _waiting_agent(ws, state):
         return
     at_prompt = bool(seen and seen.get("idle_prompt") and not seen.get("ask"))
@@ -5711,7 +5735,7 @@ def asking_holds(rows):
     for i in idx:
         r, card = rows[i], cards.get(keys[i])
         with contextlib.suppress(Exception):
-            if card and _held_stuck_agent(r, card, records, steward=True):
+            if card and _held_stuck_agent(r, card, records, steward=True) and not orchestrate.publish_unparks({**r, "card": keys[i]}, card, records):
                 v = card["forks"][orchestrate.sig(r)]
                 why = v.get("why") or "greenlight asked what to do next"
                 decision = orchestrate.fork_record(v, records) or {}
