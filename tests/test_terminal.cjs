@@ -42,25 +42,52 @@ const lastSave = async page => { await page.waitForTimeout(650); return (await p
 const tests = [];
 const test = (name, fn, query) => tests.push({name, fn, query});
 
-test("workspace host labels distinguish the same branch across hosts only", async page => {
+test("workspace host labels always show for native hosts and update on host change", async page => {
   const server = {...TREES.trees[0], _runHost: "build-server", mr: {ref: "#554", state: "opened", pipeline: "failed"}};
-  const mac = {...server, _runHost: "local", path: "/mac/widgets", name: "local-widgets"};
-  const trees = [server, mac, {...mac, project: "other/widgets", path: "/other/widgets"},
-    {...server, branch: "topic", path: "/w/topic"}, {...server, branch: "topic", path: "/w/topic2"}];
+  const mac = {...server, _runHost: "local", path: "/mac/widgets", name: "local-widgets", branch: "unique-mac"};
+  const remote = {...mac, nativeHost: false, path: "/remote/widgets", name: "remote-widgets", branch: "remote-only"};
+  const topic = {...server, branch: "topic", path: "/w/topic", name: "topic"};
+  const untagged = {...TREES.trees[1], path: "/w/untagged", name: "untagged"};
+  const bare = {ade: "orca", project: "acme/widgets", name: "detached", path: "/w/detached", branch: "", main: false, agent: "none", _runHost: "local"};
+  const trees = [server, mac, remote, topic, untagged, bare];
   const show = rows => page.evaluate(trees => term.workspaces({trees}), rows);
   const labels = () => page.$$eval("#tree .ws-host", els => els.map(e => [e.closest(".ws").dataset.k, e.textContent]));
   await show(trees);
-  assert.deepEqual(await labels(), [["w/w/widgets", "build-server"], ["w/mac/widgets", "Mac"]]);
+  assert.deepEqual(await labels(), [
+    ["w/w/widgets", "build-server"],
+    ["w/mac/widgets", "Mac"],
+    ["w/w/topic", "build-server"],
+    ["w/w/untagged", "build-server"],
+    ["w/w/detached", "Mac"]
+  ]);
   await page.evaluate(() => { $("side").style.width = "200px" });
   assert.ok(await page.$$eval("#tree .ws-host", hosts => hosts.every(host =>
+    host.querySelector("span").getBoundingClientRect().width > 0 &&
     host.getBoundingClientRect().right <= host.parentElement.querySelector(".chips").getBoundingClientRect().left)));
   for (const w of [mac, server]) {
     await page.click(`#tree .ws[data-k="w${w.path}"] .ws-host`);
     assert.equal(await page.evaluate(() => curWs), w.path);
   }
-  await show(trees.slice(1));
+  // Row-cache regression: changing _runHost or nativeHost must rebuild the cached row.
+  await show([{...topic, _runHost: "local"}, bare]);
+  assert.deepEqual(await labels(), [["w/w/topic", "Mac"], ["w/w/detached", "Mac"]]);
+  await show([{...topic, _runHost: "local", nativeHost: false}, {...bare, nativeHost: false}]);
   assert.deepEqual(await labels(), []);
+  assert.equal(await page.$('#tree .ws[data-k="w/w/detached"] .l2'), null);
 }, "?host=build-server");
+
+test("workspace host labels fall back to Mac on single-host local payloads", async page => {
+  const labels = () => page.$$eval("#tree .ws-host", els => els.map(e => [e.closest(".ws").dataset.k, e.textContent]));
+  assert.ok((await labels()).length > 0 && (await labels()).every(([, txt]) => txt === "Mac"));
+  await page.evaluate(() => term.projects([{id: "folder", name: "Folder", repos: [], dirs: ["/tmp/folder"]}]));
+  await page.evaluate(row => term.workspaces({trees: [row, {...row, path: "/w/non-native", name: "non-native", nativeHost: false}]}), TREES.trees[0]);
+  assert.deepEqual(await labels(), [["w/w/widgets", "Mac"]]);
+  await page.click('#tree .ws[data-k="w/w/widgets"] .ws-host');
+  await page.evaluate(() => term.workspaces({trees: [], hostsPending: true}));
+  assert.ok(await page.$('#tree .ws[data-k="w/w/widgets"]'));
+  assert.ok(await page.$('#tree .ws[data-k="w/tmp/folder"]'));
+  assert.deepEqual(await labels(), []);
+});
 
 test("workspace card: a legacy answer in flight across a key change must be requested again", async page => {
   const tree = key => page.evaluate(suggest_key => term.workspaces({trees:[{ade:"cmux", project:"octo/greenlight",
