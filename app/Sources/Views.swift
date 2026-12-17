@@ -598,9 +598,13 @@ struct ChatView: View, Looked {
             CanvasPanel(cv: c.canvas)  // a typed reply's table or ```stage block, over the transcript (#208)
             ScrollViewReader { sv in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: DS.Space.s12) {  // 12 inside a turn, 24 between turns
-                        ForEach(shown) { m in
-                            MsgView(m: m, c: c, name: c.name, ask: c.question(for: m), busy: c.run != nil || c.clearingCount(on: m.host ?? c.chatHost) > 0, canApprove: c.canApprove(m)).padding(.top, m.role == .you && m.id != shown.first?.id ? DS.Space.s12 : 0)
+                    VStack(alignment: .leading, spacing: DS.Space.s12) {  // 12 inside a turn, 24 between turns; RunCard stays outside LazyVStack so its tall transient height never poisons LazyVStack's row estimates
+                        if !shown.isEmpty {
+                            LazyVStack(alignment: .leading, spacing: DS.Space.s12) {
+                                ForEach(shown) { m in
+                                    MsgView(m: m, c: c, name: c.name, ask: c.question(for: m), busy: c.run != nil || c.clearingCount(on: m.host ?? c.chatHost) > 0, canApprove: c.canApprove(m)).padding(.top, m.role == .you && m.id != shown.first?.id ? DS.Space.s12 : 0)
+                                }
+                            }
                         }
                         if let r = c.run { RunCard(r: r, c: c) }
                         ForEach(Array(c.queue.enumerated()), id: \.offset) { i, q in
@@ -615,11 +619,11 @@ struct ChatView: View, Looked {
                         DispatchQueue.main.async { sv.scrollTo("bottom", anchor: .bottom) }  // after layout, or it lands short
                     }
                 }
-                .onChange(of: c.msgs.count) { sv.scrollTo("bottom") }
+                .onChange(of: c.msgs.count) { sv.scrollTo("bottom", anchor: .bottom) }
                 .onChange(of: c.canvasTick) { DispatchQueue.main.async { sv.scrollTo("bottom", anchor: .bottom) } }  // after the panel's layout (#208)
-                .onChange(of: c.run?.steps.count ?? -1) { sv.scrollTo("bottom") }
-                .onChange(of: c.run?.live.count ?? -1) { sv.scrollTo("bottom") }
-                .onChange(of: c.queue.count) { sv.scrollTo("bottom") }
+                .onChange(of: c.run?.steps.count ?? -1) { sv.scrollTo("bottom", anchor: .bottom) }
+                .onChange(of: c.run?.live.count ?? -1) { sv.scrollTo("bottom", anchor: .bottom) }
+                .onChange(of: c.queue.count) { sv.scrollTo("bottom", anchor: .bottom) }
             }.overlay { if !shown.contains(where: { $0.role != .note }) && c.run == nil && c.queue.isEmpty { emptyState } }  // a note alone (New chat's) is still empty
             if c.verbose { rule; FeedPanel(f: c.feed, c: c) }
             footer  // the composer's own border is its edge: no rule over it
@@ -1218,6 +1222,7 @@ struct ChatScrollObserver: NSViewRepresentable {
     }
     func updateNSView(_ v: ProbeView, context: Context) {
         context.coordinator.c = c
+        context.coordinator.syncSaved()
         if let sv = v.enclosingScrollView { context.coordinator.attach(sv) }
     }
 
@@ -1255,8 +1260,16 @@ struct ChatScrollObserver: NSViewRepresentable {
             }
         }
 
+        func syncSaved() {
+            if c.savedScroll == nil {
+                pendingRestore = nil
+                restoring = false
+            }
+        }
+
         @discardableResult
         private func applyPending(_ sv: NSScrollView) -> Bool {
+            syncSaved()
             guard let saved = pendingRestore, let doc = sv.documentView else { return false }
             let maxY = max(0.0, Double(doc.bounds.height - sv.contentView.bounds.height))
             guard maxY > 2 else { return false }
@@ -1274,10 +1287,11 @@ struct ChatScrollObserver: NSViewRepresentable {
             guard pendingRestore != nil else { return }
             restoring = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self, weak sv] in
-                guard let self, let sv else { return }
+                guard let self, let sv, self.pendingRestore != nil else { return }
                 if !self.applyPending(sv) {
+                    guard self.pendingRestore != nil else { return }
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self, weak sv] in
-                        guard let self, let sv else { return }
+                        guard let self, let sv, self.pendingRestore != nil else { return }
                         if !self.applyPending(sv) { self.restoring = false }
                     }
                 }
