@@ -1010,6 +1010,10 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
                 timing["sub_h"] = diag.h(sub)
             with restricted_workspace("greenlight-llm-", run_env) as (empty, child):
                 p = _run_toolless(h, cmd, text, remaining, empty, timing, child)
+        except subprocess.TimeoutExpired:
+            if timing is not None:
+                timing.pop("harness", None)
+            return ""
         except OSError as exc:
             if has_next:
                 reason = "missing" if isinstance(exc, FileNotFoundError) and exc.filename == cmd[0] else "unavailable"

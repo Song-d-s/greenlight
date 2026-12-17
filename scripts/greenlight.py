@@ -2711,6 +2711,8 @@ BUILDS_ON_WAIT_RE = re.compile(
 
 
 _REF_RESOLVED_TTL = 120
+_REF_RESOLVED_MAX = 512
+_REF_RESOLVED_LOCK = threading.Lock()
 _REF_RESOLVED_CACHE: dict[tuple[str, str, str, int], tuple[float, bool]] = {}
 
 
@@ -2718,26 +2720,30 @@ def _ref_resolved(forge, project, sigil, iid):
     """True when PR/MR or issue `iid` (with sigil '!' or '#') is merged or closed; False when open or unknown."""
     key = (forge, project, sigil, iid)
     now = time.monotonic()
-    if (cached := _REF_RESOLVED_CACHE.get(key)) is not None and now - cached[0] < _REF_RESOLVED_TTL:
-        return cached[1]
+    with _REF_RESOLVED_LOCK:
+        if (cached := _REF_RESOLVED_CACHE.get(key)) is not None and now - cached[0] < _REF_RESOLVED_TTL:
+            return cached[1]
     try:
         if forge != "github":
-            if sigil == "!":
-                st = (mr_state(forge, project, iid) or {}).get("state")
-                if st is None:
-                    return False
-                resolved = st in ("merged", "closed")
-            else:
-                iss = gl(f"projects/{pid(project)}/issues/{iid}")
-                resolved = str(iss.get("state") or "").lower() == "closed"
+            raw = mr_state(forge, project, iid) if sigil == "!" else gl(f"projects/{pid(project)}/issues/{iid}")
         else:
             # GitHub's REST issues endpoint returns state for both issues and PRs (merged PRs have state="closed"),
             # avoiding noisy `gh pr view` 404s on issue references.
-            iss = gh("api", f"repos/{project}/issues/{iid}")
-            resolved = str((iss or {}).get("state") or "").lower() == "closed"
+            raw = gh("api", f"repos/{project}/issues/{iid}")
+        st = (raw or {}).get("state")
+        if st is None:
+            return False
+        resolved = str(st).lower() in ("merged", "closed")
     except (RuntimeError, ValueError, TypeError, AttributeError):
         return False
-    _REF_RESOLVED_CACHE[key] = (now, resolved)
+    with _REF_RESOLVED_LOCK:
+        if len(_REF_RESOLVED_CACHE) >= _REF_RESOLVED_MAX:
+            expired = [k for k, (ts, _) in _REF_RESOLVED_CACHE.items() if now - ts >= _REF_RESOLVED_TTL]
+            for k in expired:
+                _REF_RESOLVED_CACHE.pop(k, None)
+            if len(_REF_RESOLVED_CACHE) >= _REF_RESOLVED_MAX:
+                _REF_RESOLVED_CACHE.clear()
+        _REF_RESOLVED_CACHE[key] = (now, resolved)
     return resolved
 
 
@@ -3080,6 +3086,8 @@ def _audited_merge(ws, mr, merge, *, full_send=False):
     proj, iid, base = ws["project"], mr["iid"], mr.get("target_branch")
     github = ws.get("forge") == "github"
     v = audit.merge_verdict(ws, mr)
+    if v.get("closed"):
+        return "done", "already merged or closed", None
     pin = ([sys.executable, str(Path(__file__).resolve().with_name("audit.py")), "checked-merge", "github" if github else "gitlab",
             proj, str(iid), base, mr["sha"], v["target_oid"], *merge]
            if mr.get("sha") and base and v.get("target_oid") else None)
@@ -4061,7 +4069,7 @@ def _hold_reply(ws, q):
 def _verdict_in_session(ws):
     """A verdict is recorded for the MR's head since this agent's session started (verify ts in s, created in ms)."""
     mr = ws.get("mr") or {}
-    v, created = mr.get("verify") or {}, ws["agent"].get("created")
+    v, created = mr.get("verify") or {}, (ws.get("agent") or {}).get("created")
     return bool(v.get("verdict") and not v.get("stale") and v.get("sha") and v["sha"] == mr.get("sha")
                 and created and (v.get("ts") or 0) * 1000 >= created)
 
