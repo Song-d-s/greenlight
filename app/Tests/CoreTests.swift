@@ -1757,11 +1757,68 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
           second.bannerBudget == 0 && second.alwaysInterrupt == ["ci-outage"])
     c.bannerBudget = Core.defaultBannerBudget; c.alwaysInterrupt = Core.defaultAlwaysInterrupt
 
-    // 6. Settings search matches Desk / rounds / budget
-    check("desk settings: search for desk, rounds, and budget finds Autonomy",
+    // 6. Settings search matches Desk / rounds / budget / deadline
+    check("desk settings: search for desk, rounds, budget, and deadline finds Autonomy",
           SettingsView.matches(SettingsView.gl, query: "desk").contains { $0.0 == "Autonomy" }
           && SettingsView.matches(SettingsView.gl, query: "rounds").contains { $0.0 == "Autonomy" }
-          && SettingsView.matches(SettingsView.gl, query: "budget").contains { $0.0 == "Autonomy" })
+          && SettingsView.matches(SettingsView.gl, query: "budget").contains { $0.0 == "Autonomy" }
+          && SettingsView.matches(SettingsView.gl, query: "deadline").contains { $0.0 == "Autonomy" })
+
+    // 7. Defaults with a deadline (#647): outbox parse, decisions forwarding, settlement, countdown, and report decode
+    let dlAt = Date().timeIntervalSince1970 + 7500
+    c.questions = []; c.lastBanner = nil
+    c.ping(#"{"record": "rec-dl-1", "text": "ws-1: PR #7 is ready.\nOptions: mark ready | keep draft", "key": "ws-1", "ws": ["ws-1"], "ping_kind": "keep-draft", "delivery": "desk", "deadline": {"at": \#(dlAt), "label": "16:00", "choice": "mark ready"}}"#)
+    let dlQ = c.waiting.first { $0.key == "ws-1" }
+    let dlDec = (c.decisions["pings"] as? [[String: Any]])?.first { ($0["ws"] as? [String]) == ["ws-1"] }?["deadline"] as? [String: Any]
+    let dlAsked = c.asked.first { ($0["ws"] as? [String]) == ["ws-1"] }?["deadline"] as? [String: Any]
+    let hadOpen = dlQ?.deadline == Deadline(at: dlAt, label: "16:00", choice: "mark ready")
+        && dlQ?.deliveryPolicy == "desk" && c.lastBanner == nil
+        && dlDec?["label"] as? String == "16:00" && dlDec?["choice"] as? String == "mark ready"
+        && dlAsked?["label"] as? String == "16:00"
+    // Settlement arrives via outbox with auto.via == "deadline": supersedes open notice and moves to Answered with Undo id
+    c.ping(#"{"record": "rec-dl-1", "text": "ws-1: PR #7 is ready.\nOptions: mark ready | keep draft", "key": "ws-1", "ws": ["ws-1"], "ping_kind": "keep-draft", "delivery": "desk", "auto": {"id": "aud-dl-1", "choice": "mark ready", "via": "deadline"}}"#)
+    let dlAnswered = c.questions.last { $0.auto == "aud-dl-1" }
+    let settledOk = c.waiting.isEmpty && dlAnswered?.answer == "Deadline: mark ready" && dlAnswered?.auto == "aud-dl-1"
+    let baseNow = Date(timeIntervalSince1970: 1_700_000_000)
+    let cdOk = deadlineCountdown(1_700_000_000, now: baseNow) == "due now"
+        && deadlineCountdown(1_700_000_030, now: baseNow) == "in <1m"
+        && deadlineCountdown(1_700_000_300, now: baseNow) == "in 5m"
+        && deadlineCountdown(1_700_007_200, now: baseNow) == "in 2h"
+        && deadlineCountdown(1_700_008_100, now: baseNow) == "in 2h 15m"
+    let repJSON = #"{"auto":[],"deadline":["keep-draft"],"deadline_kinds":[{"kind":"keep-draft","eligible":true,"opted":true},{"kind":"signoff","eligible":false,"opted":false}],"round_times":["08:30","16:00"],"round_tz":"UTC","gate":0.35,"kinds":[],"candidates":[],"recent":[{"id":"a1","ts":1700000000,"kind":"keep-draft","choice":"mark ready","act":"deadline","text":"Ready?\nOptions: mark ready | keep draft"}]}"#
+    let decoded = try? JSONDecoder().decode(AutonomyReport.self, from: Data(repJSON.utf8))
+    let decodeOk = decoded?.deadline == ["keep-draft"] && decoded?.deadlineKinds?.count == 2
+        && decoded?.deadlineKinds?[0].eligible == true && decoded?.deadlineKinds?[1].eligible == false
+        && decoded?.roundTimes == ["08:30", "16:00"] && decoded?.recent.first?.act == "deadline"
+    // Bool / non-finite deadline.at rejected; reopen sets record and updates deadline; resolve_record closes keyless notice
+    let badDl = Core.parseDeadline(["at": true, "label": "16:00", "choice": "mark ready"]) == nil
+        && Core.parseDeadline(["at": Double.nan, "label": "16:00", "choice": "mark ready"]) == nil
+    c.questions = []
+    c.ping(#"{"reopen": "ws-r", "key": "ws-r", "record": "rec-r1", "question": "Reopened?", "options": ["keep draft", "mark ready"], "delivery": "desk", "deadline": {"at": \#(dlAt), "label": "16:00", "choice": "keep draft"}}"#)
+    let reopenOk = c.waiting.first?.record == "rec-r1" && c.waiting.first?.deadline?.label == "16:00"
+    c.questions = []
+    c.ping(#"{"record": "rec-keyless", "text": "Keyless?\nOptions: keep draft | mark ready", "delivery": "desk", "deadline": {"at": \#(dlAt), "label": "16:00", "choice": "keep draft"}}"#)
+    c.ping(#"{"resolve_record": "rec-keyless", "reason": "stale at deadline"}"#)
+    let resolveRecOk = c.waiting.isEmpty && c.questions.first?.answer == "(resolved: stale at deadline)"
+    // Keyless reopen matches resolved record by record ID in place (no duplicate appended)
+    c.ping(#"{"reopen": "", "record": "rec-keyless", "question": "Keyless?", "options": ["keep draft", "mark ready"], "delivery": "desk", "deadline": {"at": \#(dlAt), "label": "16:00", "choice": "keep draft"}}"#)
+    let keylessReopenOk = c.questions.count == 1 && c.waiting.count == 1 && c.waiting.first?.record == "rec-keyless"
+    // Round times sync args, drift detection (order-independent against sorted host output), and 24h undo window boundary
+    let sortedDefaultJSON = #"{"auto":[],"deadline":["keep-draft"],"round_times":["00:30","08:30","12:30","16:30"],"round_tz":"UTC","gate":0.35,"kinds":[],"candidates":[],"recent":[]}"#
+    let sortedDefaultRep = try? JSONDecoder().decode(AutonomyReport.self, from: Data(sortedDefaultJSON.utf8))
+    c.roundTimes = Core.defaultRoundTimes
+    let orderInsensitiveSyncOk = sortedDefaultRep.map { !c.needsRoundTimesSync($0, tz: "UTC") } == true
+    c.roundTimes = ["09:00", "17:00"]
+    let syncOk = orderInsensitiveSyncOk
+        && c.roundTimesSyncArgs(tz: "America/New_York") == ["--round-times", "09:00,17:00", "--tz", "America/New_York"]
+        && c.roundTimesSyncArgs([], tz: "UTC") == ["--round-times", "off", "--tz", "UTC"]
+        && (decoded.map { c.needsRoundTimesSync($0, tz: "UTC") } == true)
+    let undoWinOk = canUndoDeadline(ts: baseNow.timeIntervalSince1970 - 3600, now: baseNow)
+        && !canUndoDeadline(ts: baseNow.timeIntervalSince1970 - 24 * 3600 - 1, now: baseNow)
+    check("deadline defaults: desk notice parse/forward, deadline settlement, countdown, report decode, reopen/resolve, sync, and 24h undo",
+          hadOpen && settledOk && cdOk && decodeOk && badDl && reopenOk && resolveRecOk && keylessReopenOk && syncOk && undoWinOk)
+    c.roundTimes = Core.defaultRoundTimes
+    c.questions = []
 }
 
 /// Runs the main run loop until `done()` holds or `secs` pass: a fixed short spin flakes on a loaded runner, where the

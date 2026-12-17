@@ -233,7 +233,7 @@ def _user_answered_streak(matching):
     """Consecutive user-answered records ending at the newest match (0 if the latest was unanswered or auto)."""
     n = 0
     for r in reversed(matching):
-        if r.get("answer") is not None and r.get("answer_via") != "auto":
+        if r.get("answer") is not None and r.get("answer_via") not in ("auto", "deadline"):
             n += 1
         else:
             break
@@ -252,7 +252,7 @@ def _dedupable(r, cut, *, mute_dismissed=True):
     return (r.get("closed_ts") or r.get("ts") or 0) > cut
 
 
-def match_ping(text, key=None, ws=(), kind=None, window=24 * 3600, now=None, *, mute_dismissed=True):
+def match_ping(text, key=None, ws=(), kind=None, window=24 * 3600, now=None, *, mute_dismissed=True, deadline=None):
     """Match a ping against prior records by situation fingerprint.
 
     If the newest matching record is open or closed within `window` seconds without a user answer (and not
@@ -282,6 +282,10 @@ def match_ping(text, key=None, ws=(), kind=None, window=24 * 3600, now=None, *, 
             if reopened:
                 latest["closed"] = None
                 latest.pop("closed_ts", None)
+                if deadline:
+                    latest["deadline"] = deadline
+                else:
+                    latest.pop("deadline", None)
                 if key:
                     latest["key"] = key
             if (still_open or reopened) and cand.get("sha") and not latest.get("acts"):
@@ -290,7 +294,8 @@ def match_ping(text, key=None, ws=(), kind=None, window=24 * 3600, now=None, *, 
                     "open": still_open or reopened, "reopened": reopened,
                     "old_key": old_key, "key": latest.get("key"), "fp": fp,
                     "question": latest.get("question") or cand["question"],
-                    "options": latest.get("shown") or latest.get("options") or cand["options"]}
+                    "options": latest.get("shown") or latest.get("options") or cand["options"],
+                    "deadline": latest.get("deadline")}
         return {"deduped": False, "repeat": _user_answered_streak(matching), "fp": fp}
 
 
@@ -397,6 +402,8 @@ def asked(text, via="ping", key=None, ws=(), kind=None, chat=None, proposal=None
                     r["proposal"] = proposal
                 else:
                     r.pop("proposal", None)
+                if not (extra and extra.get("deadline")):
+                    r.pop("deadline", None)
                 return r["id"]
             if via == "ping" and (_new_attempt(r, rec) or (key and _owns_key(r, key)) or (key is None and r["key"] is None and r["question"] == rec["question"])):
                 r["closed"] = "superseded"
@@ -433,13 +440,15 @@ def _pick(r, text):
     return r
 
 
-def settle(r, text, via, now=False):
+def settle(r, text, via, now=False, *, at=None, enqueue=True):
     """Record the answer. now: its workspace's micro-tick is due at once (deliver: the tick carries it out), not debounced."""
-    t = time.time()  # answered_ns orders answers within one second (tasks.py: an answer just after a task starts)
+    t = time.time() if at is None else float(at)  # answered_ns orders answers within one second (tasks.py: an answer just after a task starts)
     ns = int(t) * 1_000_000_000 + round((t - int(t)) * 1_000_000_000)
     r.update(answer=text, answered=ns // 1_000_000_000, answered_ns=ns, answer_via=via, choice=choice(r["options"], text),
              closed=None)
     _pick(r, text)
+    if not enqueue:
+        return
     with contextlib.suppress(Exception):  # an answer moves its workspace within a minute, not at the next scheduled tick
         import microtick  # noqa: PLC0415 - stdlib + diag only, like this module
         if not microtick.orchestrator_enabled():
@@ -447,7 +456,7 @@ def settle(r, text, via, now=False):
         ids = {w.get("worktree_id") for w in [r, *(r.get("workspaces") or [])]} - {None}
         for row in rows():
             if row.get("id") in ids and row.get("path"):  # greenlight answering itself counts toward CHAIN_MAX
-                microtick.enqueue(row["path"], "auto_answer" if via == "auto" else "answer", blocking=now, immediate=now)
+                microtick.enqueue(row["path"], "auto_answer" if via in ("auto", "deadline") else "answer", blocking=now, immediate=now)
 
 
 def chat_reply_target(message, recs=None, chat=None):
@@ -520,8 +529,9 @@ def deliver(message):
         answer = message[len(f'{prefix}{r["question"]}")\n'):].strip() if r else ""
         if not r or not answer:
             return {"did": "chief"}  # a chat question's, or one asked before its record: Chief's turn records it (heard)
-        if r["answer"] is not None and r["answer"] != answer:
-            return {"did": "stale", "why": "it was already answered"}
+        if r["answer"] is not None and (r["answer"] != answer or r.get("answer_via") in ("auto", "deadline")):
+            why = "it was already carried out by deadline default" if r.get("answer_via") == "deadline" else "it was already answered"
+            return {"did": "stale", "why": why}
         if r["answer"] is None and r["closed"]:
             return {"did": "stale", "why": str(r["closed"]).removeprefix("resolved: ")}
         tick = asks.by_tick(_pick(dict(r), answer)) and microtick.orchestrator_enabled()
@@ -1041,7 +1051,7 @@ def _ask_index(recs):
 def _load_outcome_context(recs, min_t0, now):
     """Read the local journals once for one batch of +24 h outcome evaluations."""
     # strictly: an unreadable audit would hide an undo, and a decision undone in its window must not be scored
-    autos = [e for e in _read_strict(STATE / "autonomy.jsonl") if e.get("act") == "auto"]
+    autos = [e for e in _read_strict(STATE / "autonomy.jsonl") if e.get("act") in ("auto", "deadline")]
     auto_by_rec = {e["record"]: e for e in autos if not e.get("cancelled") and isinstance(e.get("record"), str)}
     keys = {e["id"]: e.get("key") for e in autos if isinstance(e.get("id"), str)}  # an @undo: re-ask's original key
     last: dict[str, Any] | None = None
@@ -1298,7 +1308,7 @@ def calibrate(recs=None):
             continue
         prop = r.get("proposal") if isinstance(r.get("proposal"), dict) else None
         rid = r.get("id") if isinstance(r.get("id"), str) else None
-        verdict = (by_id.get(reasked.get(rid)) if r.get("answer_via") == "auto" else r) if prop else None
+        verdict = (by_id.get(reasked.get(rid)) if r.get("answer_via") in ("auto", "deadline") else r) if prop else None
         # an agreement sample needs the proposed index; the answer's choice None (typed, no option) is a disagreement
         has_agree = bool(prop and verdict is not None and verdict.get("answer") is not None
                          and isinstance(prop.get("index"), int) and not isinstance(prop["index"], bool))

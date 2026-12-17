@@ -1409,7 +1409,7 @@ def _interrupted_rereview_guard(r, card, sha, target, records):
         return None
     recs = ws_state.decision_records() if records is None else records
     ans = fork_answer(fork_v, recs)
-    if not ans or ans.get("answer_via") == "auto":
+    if not ans or ans.get("answer_via") in ("auto", "deadline"):
         return {"do": "skip", "why": "interrupted re-review launch needs the user's answer"}
     if ans.get("choice") != 0:
         return {"do": "skip", "why": "the user left the interrupted re-review launch parked"}
@@ -1449,7 +1449,7 @@ def _hold_answer(ans, hold, r):
     did = ans.get("did")
     if did and did not in ("done", "over"):
         return None
-    if ans.get("answer_via") == "auto":
+    if ans.get("answer_via") in ("auto", "deadline"):
         if (asks.chosen(ans) or {}).get("id") not in asks.ACTING:
             return None
         return "wait" if not did and fullsend.is_member(r) else "release"
@@ -1691,17 +1691,17 @@ def _with_auto_id(hold, records):
     if hold.get("auto_id") or not hold.get("ping_key"):
         return hold
     rec = fork_record(hold, records) or {}
-    aid = _auto_answer_id(rec.get("id")) if rec.get("answer_via") == "auto" else None
+    aid = _auto_answer_id(rec.get("id")) if rec.get("answer_via") in ("auto", "deadline") else None
     return hold | {"auto_id": aid} if aid else hold
 
 
 def _auto_answer_id(rid):
-    """The autonomy audit id of the answer Full send gave itself on record rid, or None."""
+    """The autonomy audit id of the answer Full send or deadline default gave itself on record rid, or None."""
     if not rid:
         return None
     import autonomy  # noqa: PLC0415
     return next((a["id"] for a in reversed(autonomy.audit_log())
-                 if a.get("act") == "auto" and a.get("record") == rid and not a.get("cancelled")), None)
+                 if a.get("act") in ("auto", "deadline") and a.get("record") == rid and not a.get("cancelled")), None)
 
 
 def _repair_row(r):
@@ -1920,14 +1920,17 @@ def fork_record(v, records):
 
 def fork_answer(v, records):
     rec = fork_record(v, records)
-    return rec if rec and greenlight._is_num(rec.get("answered")) and rec["answered"] >= v.get("ts", 0) else None
+    if (not rec or rec.get("undone") or rec.get("did") in ("undone", "stale", "failed", "late")
+            or (rec.get("answer_via") == "deadline" and rec.get("did") not in ("done", "over"))):
+        return None
+    return rec if greenlight._is_num(rec.get("answered")) and rec["answered"] >= v.get("ts", 0) else None
 
 
 def _human_verdict(v, records):
     if v.get("auto_id") and (fork_record(v, records) or {}).get("key") == f"@undo:{v['auto_id']}":
         return True
     ans = fork_answer(v, records)
-    return ans.get("answer_via") != "auto" if ans else v.get("provider") == "user"
+    return ans.get("answer_via") not in ("auto", "deadline") if ans else v.get("provider") == "user"
 
 
 def _attempt_key(r, s, assignment, generation):
@@ -1988,7 +1991,7 @@ def _retry_limit(r, s, cached, answered, attempts, repeated=None):
     if not repeated and attempts < MAX_AUTO_ATTEMPTS:
         return None
     if cached and (cached["choice"] == FORK[-1] or not cached.get("done")):
-        if answered and answered.get("answer_via") != "auto":
+        if answered and answered.get("answer_via") not in ("auto", "deadline"):
             return None
         if cached.get("human_only") and not answered and cached["choice"] == FORK[-1]:
             return None
@@ -2041,8 +2044,9 @@ def left_it(v):
     """Check for a late hold or a withdrawn retry authorization before launching."""
     if not v or not v.get("ping_key"):
         return False
-    ans = fork_answer(v, ws_state.decision_records())
-    if v.get("provider") in ("auto", "user") and v.get("choice") == FORK[0] and not ans:
+    records = ws_state.decision_records()
+    ans = fork_answer(_with_auto_id(v, records), records)
+    if v.get("provider") in ("auto", "deadline", "user") and v.get("choice") == FORK[0] and not ans:
         return True
     return bool(ans and ans.get("choice") != 0)
 
@@ -2211,8 +2215,7 @@ def _plan_nonagent(r, card, nxt, records):
     if prior_question.get("awaiting_nonagent"):
         if records is None:
             records = ws_state.decision_records()
-        answered = next((d for d in records if d.get("key") == prior_question.get("ping_key")
-                         and d.get("answered", 0) and d["answered"] >= prior_question.get("ts", 0)), None)
+        answered = fork_answer(_with_auto_id(prior_question, records), records)
         if not answered:
             return {"do": "skip", "why": "interrupted launch needs the user's answer"}, records
         if answered.get("choice") != 0:
@@ -2242,14 +2245,17 @@ def _plan_agent_fork(r, card, nxt, s, why, judge, records, attempts, generation)
     cached = card["forks"].get(s)
     if cached and cached.get("ping_key") and records is None:
         records = ws_state.decision_records()
+    if cached and cached.get("ping_key"):
+        cached = _with_auto_id(cached, records or [])
     answered = fork_answer(cached, records or []) if cached else None
-    if cached and not cached.get("done") and cached.get("ping_key") and cached.get("provider") in ("auto", "user"):
+    if cached and not cached.get("done") and cached.get("ping_key") and cached.get("provider") in ("auto", "deadline", "user"):
         cached = cached | {"choice": FORK[-1], "done": True}  # interrupted between planning a retry and launching
     repeated = _same_conflict(r, card) if generation else None
     if limit := _retry_limit(r, s, cached, answered, attempts, repeated):
         return {"do": "fork", "sig": s, "why": limit["why"], "verdict": limit}, False, records
     if cached and cached["choice"] == FORK[-1] and answered and answered.get("choice") == 0:
-        provider = "auto" if answered.get("answer_via") == "auto" else "user"
+        via = answered.get("answer_via")
+        provider = "auto" if via == "auto" else "deadline" if via == "deadline" else "user"
         cached = {**cached, "choice": FORK[0], "provider": provider, "done": False, "why": f"{provider} chose dispatch again"}
     latest = next((d for d in card["dispatches"] if d.get("sig") == s), None)
     if cached and cached.get("done") and cached["choice"] != FORK[-1] and latest and latest.get("judged"):
@@ -3996,7 +4002,7 @@ def _act_dispatch_or_fork(r, name, a, key, ref, cards, snapshot, peers):
         expected = ws_state.fork_token(cards[key]) if key in cards else None
         # Keep the question on the card until record_dispatch confirms a worker took the retry.
         # Otherwise a late Undo can cancel the launch, then lose its re-ask to close_stale on the next scan.
-        retry = v.get("ping_key") and v.get("provider") in ("auto", "user") and v["choice"] == FORK[0]
+        retry = v.get("ping_key") and v.get("provider") in ("auto", "deadline", "user") and v["choice"] == FORK[0]
         saved = v | {"choice": FORK[-1], "done": True, "why": a["why"]} if retry else v
         if not set_fork(key, a["sig"], saved, expected,
                         f"greenlight: judged ({v['provider']}, {v.get('confidence')}) → {v['choice']}: {a['why']}"):
@@ -4528,7 +4534,7 @@ def tick(workspace=None, generation=None):
     card_failures = [r for r in rows if r.get("_card_error")]
     out["phases"]["cards"] = {"ok": not card_failures, "moved": moved}
     try:  # first: an answer moves its workspace off the user before anything asks about it again
-        out["phases"]["answers"] = {"ok": True, "done": asks.run_answers(rows)}
+        out["phases"]["answers"] = {"ok": True, "done": asks.run_answers(rows, full=not workspace)}
     except Exception as e:  # noqa: BLE001 - one answer that can't be carried out never stops the tick
         out["phases"]["answers"] = {"ok": False, "error": str(e)[:200]}
     try:  # before `me` and the plan: a stalled agent's workspace is the user's this tick

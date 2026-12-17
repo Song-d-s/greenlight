@@ -5321,12 +5321,13 @@ def delivery_policy(kind, cfg=None):
     return _mod("autonomy").delivery_policy(kind, cfg=cfg, state=STATE)
 
 
-def _dedupe_ping(text, key, display_ws, decision_ws, kind, decisions_mod, delivery_meta, trail, *, mute_dismissed=True):
+def _dedupe_ping(text, key, display_ws, decision_ws, kind, decisions_mod, delivery_meta, trail, *, mute_dismissed=True, deadline=None):
     """Dedupe pings by situation fingerprint (kind, worktree, step, normalised options). trail: the ping's diag fields, logged
     once here with outcome="deduped" in place of the delivered event (#654).
     Returns (deduped_result, match_info). When deduped_result is not None, no new record or banner is sent."""
     try:
-        match = decisions_mod.match_ping(text, key=key, ws=decision_ws, kind=kind, window=FLAP, mute_dismissed=mute_dismissed)
+        match = decisions_mod.match_ping(text, key=key, ws=decision_ws, kind=kind, window=FLAP,
+                                         mute_dismissed=mute_dismissed, deadline=deadline)
     except OSError:
         return None, None
     if not match["deduped"]:
@@ -5341,6 +5342,7 @@ def _dedupe_ping(text, key, display_ws, decision_ws, kind, decisions_mod, delive
     if match.get("reopened"):  # sync the app's inbox quietly without sending a second banner
         outbox({"reopen": match.get("old_key") or live_key or "", "record": match["id"],
                 "question": match["question"], "options": match["options"]}
+               | ({"deadline": match["deadline"]} if match.get("deadline") else {})
                | ({"key": live_key} if live_key else {}) | ({"ws": display_ws} if display_ws else {}) | delivery_meta)
     diag.event("ping", **trail, outcome="deduped", n=match["asked"])
     print(f"skipped: situation {match['fp']} already asked ({match['asked']}x)")
@@ -5366,6 +5368,7 @@ def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, *, meta
     outcome rate keeps it below tier 1 (autonomy.outcome_holds): that's asked."""
     decisions_mod = _mod("decisions")
     ev = ({"text": q["text"], "raw": q["raw"]} | ({"key": key} if key else {}) | ({"ws": display_ws} if display_ws else {})
+          | ({"deadline": meta["deadline"]} if isinstance(meta, dict) and meta.get("deadline") else {})
           | delivery_meta)
     conf = q.get("confidence")  # the writer's; none on a repeat of an earlier record's answers
     extra = ({f: q[f] for f in ("options", "shown", "acts", "raw")} | q.get("binding", {})
@@ -5557,22 +5560,78 @@ def _ping_proposal(q, slug, eff_kind, key, decision_ws, text, reuse, never_auto,
     return loop, fs, prop, q
 
 
+def _deadline_for_ping(eff_kind, text, q, key, decision_ws, ask, proactive, reuse, never_auto, publication, autonomy_mod, decisions_mod):
+    """Build {at, label, choice} for an opted-in, eligible, executable deadline ping, or None when it must ask normally."""
+    if (ask or proactive or reuse or never_auto or publication
+            or str(key or "").startswith("@undo:") or (q and (q.get("loop") or q.get("loop_breaker")))):
+        return None
+    if not autonomy_mod.deadline_eligible(eff_kind):
+        return None
+    s = autonomy_mod.settings()
+    if eff_kind not in (s.get("deadline") or ()):
+        return None
+    if q:
+        acts, shown = q.get("acts") or [], q.get("shown") or []
+        if not acts or not shown:
+            return None
+        first_label, first_act = shown[0], acts[0]
+        native0 = (q.get("options") or [None])[0]
+        question = decisions_mod.split_options(q["text"])[0]
+        if not autonomy_mod.deadline_option_allowed(first_label, question, first_act=first_act, raw=q.get("raw") or text, native_option=native0):
+            return None
+    else:
+        question, opts = decisions_mod.split_options(text)
+        if not opts:
+            return None
+        first_label, first_act = opts[0], None
+        if not autonomy_mod.deadline_option_allowed(first_label, question):
+            return None
+    row = autonomy_mod.resolve_row(decision_ws, text)
+    if not _mod("asks").deadline_executable(first_label, eff_kind, row=row, first_act=first_act):
+        return None
+    nxt = autonomy_mod.next_round_at(s=s)
+    if not nxt:
+        return None
+    return {"at": nxt[0], "label": nxt[1], "choice": first_label}
+
+
+def _schedule_deadline_wake(decision_ws, deadline):
+    """Best-effort micro-tick wake at the round deadline so due defaults run at the round time."""
+    if not deadline or not decision_ws:
+        return
+    with contextlib.suppress(Exception):
+        import microtick  # noqa: PLC0415
+        if not microtick.orchestrator_enabled():
+            return
+        ids = set(decision_ws)
+        for row in _mod("decisions").rows():
+            if (row.get("id") in ids or row.get("name") in ids) and row.get("path"):
+                microtick.enqueue(row["path"], "deadline", due_at=deadline["at"])
+
+
 def _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_ws, decision_ws, kind, ask,
-                          decisions_mod, delivery_meta, trail, publication=None):
+                          decisions_mod, delivery_meta, trail, publication=None, deadline=None):
     """Dedupe by situation fingerprint when allowed, then deliver the composed or plain question."""
     match = None
     if dedupe and not auto_failed and not (key or "").startswith("@undo:"):
         done, match = _dedupe_ping(text, key, display_ws, decision_ws, kind, decisions_mod, delivery_meta, trail,
-                                   mute_dismissed=dedupe != "open")
+                                   mute_dismissed=dedupe != "open", deadline=deadline)
         if done is not None:
+            if done.get("open") and match and match.get("deadline"):
+                _schedule_deadline_wake(decision_ws, match["deadline"])
             return done
     diag.event("ping", **trail)  # one trail event per ping: delivered here, or an early exit's outcome
-    meta = ((publication or {}) | ({"repeat": match["repeat"]} if match and match["repeat"] else {})) or None
+    meta = ((publication or {}) | ({"repeat": match["repeat"]} if match and match["repeat"] else {})
+            | ({"deadline": deadline} if deadline else {})) or None
     if q:  # no tier-1 answer for the caller's own options: the question asks.py wrote (or its plain one)
-        return _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, meta=meta)
-    if prop and prop["tier"] == 2:
-        ev["suggest"] = {f: prop[f] for f in ("choice", "index", "prob", "count", "agree")}
-    return _deliver(ev, decision_ws, kind, prop, ask, meta=meta)
+        res = _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, meta=meta)
+    else:
+        if prop and prop["tier"] == 2:
+            ev["suggest"] = {f: prop[f] for f in ("choice", "index", "prob", "count", "agree")}
+        res = _deliver(ev, decision_ws, kind, prop, ask, meta=meta)
+    if deadline and isinstance(res, dict) and res.get("asked"):
+        _schedule_deadline_wake(decision_ws, deadline)
+    return res
 
 
 def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, *, publication=None, reuse=False, never_auto=False, dedupe=True):
@@ -5619,8 +5678,13 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, 
     if q and q["auto"] is not None:
         diag.event("ping", **trail)
         return _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta)
+    deadline = _deadline_for_ping(eff_kind, text, q, key, decision_ws, ask, proactive, reuse, never_auto, publication, autonomy_mod, decisions_mod)
+    if deadline:
+        delivery_meta = delivery_meta | {"delivery": "desk"}
+        trail = trail | {"delivery": "desk"}
+        ev = ev | {"delivery": "desk", "deadline": deadline}
     return _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_ws, decision_ws, kind, ask,
-                                 decisions_mod, delivery_meta, trail, publication=publication)
+                                 decisions_mod, delivery_meta, trail, publication=publication, deadline=deadline)
 
 
 FLAP = 24 * 3600
@@ -5740,7 +5804,7 @@ def stuck_moot(key, rec, row, card):
         # A delayed activity sample from before the question isn't a new turn.
         began = ag.get("state_since")
         if working and not rec.get("undo_of") and (not isinstance(began, int) or began <= 0 or began // 1000 > since) and (
-                not rec.get("answered") or rec.get("answer_via") == "auto"):
+                not rec.get("answered") or rec.get("answer_via") in ("auto", "deadline")):
             return working
         import fullsend  # noqa: PLC0415
         import local_gates  # noqa: PLC0415
@@ -5828,12 +5892,16 @@ def _load_stale_ping_context(open_pings, ws_prefixes):
 
 
 def _holds_undo(row, key):
-    """A diff re-review hold waits on this Undo's question (orchestrate's auto_id, found again from its record if a crash lost
-    it): it stays open while the hold does. Reads the card without its lock (close_stale already holds it); fails closed to
-    the question staying open."""
+    """A diff re-review hold or a 24h deadline undo waits on this Undo's question: it stays open while the workspace is
+    alive so close_stale doesn't auto-resolve a re-opened question right after the deadline action moved it off `me`."""
     try:
         import orchestrate  # noqa: PLC0415
         import ws_state  # noqa: PLC0415
+        aid_from_key = key.removeprefix("@undo:") if isinstance(key, str) and key.startswith("@undo:") else ""
+        if (aid_from_key and (row.get("next") or {}).get("owner") != "done"
+                and any(e.get("id") == aid_from_key and e.get("act") == "deadline" for e in _mod("autonomy").audit_log())
+                and any(r.get("key") == key and _mod("decisions").is_open(r) for r in _mod("decisions").load())):
+            return True
         card = ws_state.load(row["card"]) if row.get("card") and ws_state.path(row["card"]).exists() else {}
         hold = card.get("rereview_hold") or {}
         if hold and not hold.get("auto_id"):
