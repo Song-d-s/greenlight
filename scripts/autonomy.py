@@ -23,6 +23,7 @@ kinds can't be opted in at all (not even their "not yet"): the lifecycle's human
     autonomy.py settings [--json]       # opted-in kinds, gate threshold, calibration, candidates, recent auto acts, delivery policy
     autonomy.py set [--auto K on|off]... [--deadline K on|off]... [--round-times CSV|off] [--tz TZ] [--gate 0.35] [--delivery K banner|desk|board]...
     autonomy.py set --written-bar <0.5-1.0|off> [--repo OWNER/REPO] [--kinds k1,k2] [--answers tell,fix,verify]
+    autonomy.py promotions [--run] [--json]  # weekly kind x repo promotion cases, active promotions, and demotion check
     autonomy.py undo <audit id>         # ask again after an auto answer; does not reverse an action
     autonomy.py log [--json]            # autonomy.jsonl: auto answers, held pings, undos
 
@@ -85,6 +86,8 @@ DELIVERY_DEFAULTS: dict[str, str] = {
     "agent-waiting": "desk",
     "task-stalled": "desk",  # Chief's task watch (tasks.check): a stalled task waits at the desk, not as a banner
     "fleet-review": "desk",  # Weekly fleet review (fleet_review.py): one Desk item with up to 3 one-tap proposals
+    "promotion": "desk",     # Chief's weekly promotion case (#648): waits on the desk for approval
+    "demotion": "desk",      # Chief's demotion notice (#648): appears in the next desk round
 }
 DELIVERY_KINDS = tuple(dict.fromkeys((*DELIVERY_DEFAULTS, *KINDS, *PROACTIVE)))
 T1, T2 = decisions.T1, decisions.T2
@@ -92,13 +95,24 @@ MODEL_WEIGHT = 4      # the model's pick counts as this many past answers
 MIN_BAND = 5          # proposals in a tier before its measured accuracy caps P
 MIN_OUTCOMES = 10     # carried-out decisions with a known +24 h outcome before their outcome rate caps P
 GRADUATE = 10         # tier-1-strength proposals, right >= T1 of the time, before a kind is suggested for opt-in
+PROMOTE_COOLDOWN = 7 * 86400  # at most one promotion desk item per eligible kind x repo per week
+PROMOTE_BAR = T1      # agreement and outcome rate bar for promotion cases and demotion
+DEMOTE_WINDOW = 10    # last 10 known-outcome decisions checked for demotion
+PROMOTE_RISKS = ("low", "medium")
+_RISK_RANK = {"low": 0, "medium": 1}
+KIND_LABELS = {
+    "delete-workspace": "deleting finished workspaces",
+    "keep-draft": "keeping drafts as drafts",
+    "milestone": "setting milestones",
+    "agent-stuck": "re-dispatching stuck agents",
+}
 HALF_LIFE = 14 * 86400  # the gate forgets a dismissal (and an answer) by half every two weeks
 STALE = 24 * 3600     # a proactive question left unanswered this long was ignored
 LOOP_WINDOW = 24 * 3600  # window for counting repeated stucks on the same workspace + step
 LOOP_MAX = 11  # the highest limit the state card can show: ws_state keeps its 12 newest dispatches
 DEFAULTS: dict[str, Any] = {
     "auto": [], "deadline": [], "round_times": list(DEFAULT_ROUND_TIMES), "round_tz": "",
-    "gate": 0.35, "written_bar": [], "loop_limit": 2,
+    "gate": 0.35, "written_bar": [], "loop_limit": 2, "promotions": [], "never_promote": [],
 }  # written_bar: asks.bar (Full send's own answers), set_written_bar
 RUBRIC = ("Is this message worth interrupting the user for right now? 1 when it is concrete and new: it names a "
           "specific workspace or MR, says what changed, and asks for one decision only they can make. 0 when it is "
@@ -277,6 +291,59 @@ def _raw_settings():
         return {}
 
 
+def _promo_valid(e):
+    """Whether a promotion entry in autonomy.json is valid: non-gate kind in KINDS, non-empty repo, low or medium risk."""
+    if not isinstance(e, dict):
+        return False
+    kind = decisions.slug(e.get("kind") or "") if isinstance(e.get("kind"), str) else ""
+    repo = e.get("repo")
+    return kind in KINDS and kind not in GATES and isinstance(repo, str) and bool(repo.strip()) and e.get("risk") in PROMOTE_RISKS
+
+
+def _live_promotions(listed):
+    """Valid promotion entries, deduplicated by (kind, repo.lower())."""
+    seen: set[tuple[str, str]] = set()
+    out: list[dict[str, Any]] = []
+    for e in listed if isinstance(listed, list) else ():
+        if not _promo_valid(e):
+            continue
+        kind, repo = decisions.slug(e["kind"]), e["repo"].strip()
+        key = (kind, repo.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        item: dict[str, Any] = {"kind": kind, "repo": repo, "risk": e["risk"]}
+        approved_at = decisions._num(e.get("approved_at"))
+        if approved_at is not None:
+            item["approved_at"] = int(approved_at)
+        out.append(item)
+    return out
+
+
+def _clean_never_promote(listed):
+    if not isinstance(listed, list):
+        return []
+    return sorted({slug for k in listed if isinstance(k, str) and (slug := decisions.slug(k))})
+
+
+def _promo_match(kind, repo, risk_, s):
+    """Matching approved promotion entry covering (kind, repo, risk_), else None."""
+    if not isinstance(repo, str) or not repo.strip() or kind in GATES or risk_ not in _RISK_RANK:
+        return None
+    want, repo_l = _RISK_RANK[risk_], repo.strip().lower()
+    for e in _live_promotions((s or {}).get("promotions")):
+        if e["kind"] == kind and e["repo"].lower() == repo_l and _RISK_RANK[e["risk"]] >= want:
+            return e
+    return None
+
+
+def _promo_covers(kind, repo, risk_, s):
+    """Whether (kind, repo, risk_) is already covered by global auto opt-in (low risk) or a repo promotion."""
+    if risk_ == "low" and kind in ((s or {}).get("auto") or ()) and kind not in GATES:
+        return True
+    return _promo_match(kind, repo, risk_, s) is not None
+
+
 def settings():
     s = _raw_settings()
     out = dict(DEFAULTS)
@@ -297,6 +364,10 @@ def settings():
         elif k == "round_tz":
             if isinstance(v, str):
                 out[k] = v.strip()
+        elif k == "promotions":
+            out[k] = _live_promotions(v)
+        elif k == "never_promote":
+            out[k] = _clean_never_promote(v)
         else:
             out[k] = v
     return out
@@ -385,6 +456,12 @@ def settings_lock():
     STATE.mkdir(parents=True, exist_ok=True)
     with (STATE / "autonomy-settings.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+@contextlib.contextmanager
+def promotions_lock():
+    with state_io.file_lock(STATE / "autonomy-promotions.lock"):
         yield
 
 
@@ -548,9 +625,10 @@ calibrate = decisions.calibrate
 def candidates(cal=None, s=None):
     """Kinds worth opting in: not yet, and their tier-1-strength proposals were right at least T1 of the time."""
     cal, s = calibrate() if cal is None else cal, settings() if s is None else s
+    never = set(_clean_never_promote(s.get("never_promote")))
     out = []
     for kind in KINDS:
-        if kind in GATES:
+        if kind in GATES or kind in never:
             continue
         b = cal.get(kind, {}).get("bands", {}).get("auto", {})
         # never one whose outcome rate keeps it below tier 1: opting it in would answer nothing
@@ -762,7 +840,58 @@ def outcome_holds(kind, cal=None):
     return bool(kind) and outcome_cap(cal.get(kind), 1.0, []) < T1
 
 
-def propose(kind, text, recs=None, s=None, full_send=None, *, ws=None, step=None, now=None):
+def _apply_caps(p, cal, out_cal, why):
+    """Apply outcome (`out_cal`) and band-agreement (`cal`) caps until P settles across bands."""
+    for _ in range(len(decisions.BANDS) + 1):
+        before = p
+        b = (cal or {}).get("bands", {}).get(decisions.band(p))
+        floor = T1 if p >= T1 else T2 if p >= T2 else 0
+        # both caps of P's band apply to P as it entered that band: the agreement cap moving P down first must never skip it
+        caps = [outcome_cap(out_cal, before, why)]
+        if b and b["n"] >= MIN_BAND and b["acc"] < floor:  # a band whose proposals measured below its floor caps P at that
+            why.append(f"capped at {b['right'] * 100 // b['n'] / 100:.2f}: {b['right']} of {b['n']} such proposals were right")
+            caps.append(b["acc"])
+        p = min(caps)
+        if p == before:
+            break
+    return p
+
+
+def _single_repo(projects):
+    """Single non-empty repo shared by all entries in `projects` (case-insensitive), else None."""
+    if not projects or any(not isinstance(p, str) or not p.strip() for p in projects):
+        return None
+    repos = {p.strip().lower(): p.strip() for p in projects if isinstance(p, str)}
+    return next(iter(repos.values())) if len(repos) == 1 else None
+
+
+def _resolve_repo(ws=(), text=""):
+    """Single repo shared by every workspace named in `ws` (or inferred from `text`), else None (fail closed)."""
+    ws_list = ([ws] if ws else []) if isinstance(ws, str) else [w for w in (ws or ()) if isinstance(w, str) and w]
+    scanned = [r for r in decisions.rows() if isinstance(r, dict)]
+    if ws_list:
+        by_id = {r["id"]: r for r in scanned if isinstance(r.get("id"), str) and r["id"]}
+        by_name: dict[str, list[dict[str, Any]]] = {}
+        for r in scanned:
+            if isinstance(r.get("name"), str) and r["name"]:
+                by_name.setdefault(r["name"], []).append(r)
+        projects: list[Any] = []
+        for w in ws_list:
+            if w in by_id:
+                projects.append(by_id[w].get("project"))
+            elif w in by_name:
+                projects.extend(r.get("project") for r in by_name[w])
+            else:
+                return None
+        return _single_repo(projects)
+    if not text:
+        return None
+    hits = [r for r in scanned if isinstance(r.get("name"), str) and len(r["name"]) > 3
+            and re.search(rf"(?<![\w/.-]){re.escape(r['name'])}(?![\w/-])", text)]
+    return _single_repo([r.get("project") for r in hits])
+
+
+def propose(kind, text, recs=None, s=None, full_send=None, *, ws=None, step=None, now=None, repo=None):
     """The proposal for a question of this kind (text may end in an Options line), or None when it isn't one we
     propose for (an unknown kind, no options). full_send: the full-send model (scripts/fullsend.py) when the question is
     about a workspace in full send: it makes the pick, and a sure medium-risk answer is given for you (never a gate's)."""
@@ -772,7 +901,13 @@ def propose(kind, text, recs=None, s=None, full_send=None, *, ws=None, step=None
         return None
     recs = decisions.load() if recs is None else recs
     s = settings() if s is None else s
-    counts, n = tally(kind, options, recs)
+    if repo is None:
+        repo = _resolve_repo(ws, question)
+    repo_promo = _promo_match(kind, repo, "low", s)
+    repo_recs = ([r for r in recs if isinstance(r.get("repo"), str) and r["repo"].strip().lower() == repo.strip().lower()]
+                 if repo_promo and isinstance(repo, str) else None)
+    tally_recs = repo_recs if repo_recs is not None else recs
+    counts, n = tally(kind, options, tally_recs)
     k = len(options)
     if kind == "agent-stuck" and (loop := loop_state(kind, ws=ws, text=question, step=step, recs=recs, s=s, now=now)):
         post = [(c + 1) / (n + k) for c in counts]
@@ -780,7 +915,7 @@ def propose(kind, text, recs=None, s=None, full_send=None, *, ws=None, step=None
         msg = f"loop breaker: {loop['count']} re-stucks on {loop['step'] or 'step'} in 24h (limit {loop['limit']})"
         return {"kind": kind, "choice": options[i], "index": i, "prob": round(post[i], 3), "tier": 3, "risk": risk(options[i]),
                 "provider": "history", "count": n, "agree": counts[i], "why": msg, "loop": loop}
-    m = model_choice(question, options, notes(kind, question, recs), model=full_send)
+    m = model_choice(question, options, notes(kind, question, tally_recs), model=full_send)
     w = MODEL_WEIGHT if m else 0
     # the past answers as a Dirichlet(1) posterior, with the model's pick worth w answers of its own
     post = [(c + 1 + (w * m["prob"] if m and i == m["index"] else w * (1 - m["prob"]) / (k - 1) if m else 0)) / (n + k + w)
@@ -792,30 +927,24 @@ def propose(kind, text, recs=None, s=None, full_send=None, *, ws=None, step=None
     if sure:
         i, p = m["index"], max(post[m["index"]], m["prob"])
     why: list[str] = []
-    cal = calibrate(recs).get(kind)
-    for _ in range(len(decisions.BANDS) + 1):  # each cap can move P into a lower band, whose own caps then apply: until P settles
-        before = p
-        b = (cal or {}).get("bands", {}).get(decisions.band(p))
-        floor = T1 if p >= T1 else T2 if p >= T2 else 0
-        # both caps of P's band apply to P as it entered that band: the agreement cap moving P down first must never skip it
-        caps = [outcome_cap(cal, before, why)]
-        if b and b["n"] >= MIN_BAND and b["acc"] < floor:  # a band whose proposals measured below its floor caps P at that
-            why.append(f"capped at {b['right'] * 100 // b['n'] / 100:.2f}: {b['right']} of {b['n']} such proposals were right")
-            caps.append(b["acc"])
-        p = min(caps)
-        if p == before:
-            break
+    cal = calibrate(repo_recs, verdicts=recs).get(kind) if repo_recs is not None else calibrate(recs).get(kind)
+    out_cal = cal if (repo_recs is None or (cal or {}).get("outcome_n", 0) >= MIN_OUTCOMES) else calibrate(recs).get(kind)
+    p = _apply_caps(p, cal, out_cal, why)
     r = risk(options[i])
+    promo = _promo_match(kind, repo, r, s)
     opted = kind in s["auto"] and kind not in GATES
+    promoted = bool(promo) and _promo_text_risk(options[i], question) in PROMOTE_RISKS
     # full send answers a sure medium-risk pick too, never a gate's, and never one undo can't take back (delete, stop, reset, merge...),
     # whether the option or the question says so ("reset it onto main? yes")
     full = sure and kind != "delete-workspace" and not any(x.search(t) for x in (GONE_RE, HIGH_RE) for t in (options[i], question))
-    t = 3 if kind in GATES else tier_of(p, r, opted, full)
+    t = 3 if kind in GATES else tier_of(p, r, opted, full or promoted)
     if full and t == 1:
         why.append(f"full send: answered on {full_send}")
-    elif r != "low":
+    elif promoted and t == 1 and promo:
+        why.append(f"promoted: {kind} in {promo['repo']} ({promo['risk']} risk)")
+    elif r != "low" and not promoted:
         why.append(f"{options[i]!r} is {r} risk: {'always asked' if r == 'high' else 'never answered for you'}")
-    elif p >= T1 and not opted:
+    elif p >= T1 and not opted and not promoted:
         why.append(f"{kind} isn't opted in to auto answers")
     prob = round(p, 3) if decisions.band(round(p, 3)) == decisions.band(p) else math.floor(p * 1000) / 1000  # 0.9496 is no 0.95
     return {"kind": kind, "choice": options[i], "index": i, "prob": prob, "tier": t, "risk": r,
@@ -1136,6 +1265,503 @@ def deadline_kinds(s=None):
     return [{"kind": k, "eligible": deadline_eligible(k), "opted": deadline_eligible(k) and k in opted} for k in ordered]
 
 
+def _is_open_safe(r):
+    """Open check that tolerates partial/hand-edited decision dicts without KeyError."""
+    return isinstance(r, dict) and r.get("answer") is None and not r.get("closed")
+
+
+def _promo_scope_key(obj):
+    """Extract normalized (slug(kind), repo.strip().lower()) from a dict, or None."""
+    if not isinstance(obj, dict):
+        return None
+    k, repo = obj.get("kind"), obj.get("repo")
+    pk = decisions.slug(k) if isinstance(k, str) and k else ""
+    pr = repo.strip().lower() if isinstance(repo, str) and repo.strip() else ""
+    return (pk, pr) if pk and pr else None
+
+
+def _promo_sort_key(r, idx):
+    """Exact integer nanosecond sort key (ns, idx) from answered_ns, else answered, else ts."""
+    raw_ns = r.get("answered_ns")
+    if isinstance(raw_ns, int) and not isinstance(raw_ns, bool):
+        return (raw_ns, idx)
+    ts = decisions._num(r.get("answered"))
+    if ts is None:
+        ts = decisions._num(r.get("ts"))
+    return (round(ts * 1_000_000_000) if ts is not None else 0, idx)
+
+
+def _recent_known_outcomes(recs):
+    """Chronologically newest DEMOTE_WINDOW known-outcome decisions from `recs` (list of (sort_key, rec))."""
+    known = [(_promo_sort_key(r, idx), r) for idx, r in enumerate(recs)
+             if isinstance(r, dict) and r.get("answer") is not None
+             and isinstance(r.get("outcome"), str) and r["outcome"] in decisions.KNOWN_OUTCOMES]
+    return sorted(known, key=lambda x: x[0])[-DEMOTE_WINDOW:]
+
+
+def _promo_blocked_scopes(valid_recs, audit_entries, now):
+    """(kind, repo.lower()) pairs that already have an open promotion ping or hit the 7-day cooldown."""
+    blocked: set[tuple[str, str]] = set()
+    for r in valid_recs:
+        if r.get("kind") != "promotion" or not (scope := _promo_scope_key(r.get("promotion"))):
+            continue
+        times = [t for t in (decisions._num(r.get("ts")), decisions._num(r.get("answered")), decisions._num(r.get("closed_ts"))) if t is not None]
+        last_ts = max(times, default=0.0)
+        if _is_open_safe(r) or now - last_ts < PROMOTE_COOLDOWN:
+            blocked.add(scope)
+    for e in audit_entries:
+        if not isinstance(e, dict) or e.get("act") not in ("demote", "promote_defer"):
+            continue
+        if not (scope := _promo_scope_key(e)):
+            continue
+        ts = decisions._num(e.get("ts")) or 0.0
+        if now - ts < PROMOTE_COOLDOWN:
+            blocked.add(scope)
+    return blocked
+
+
+def _promo_text_risk(option_text, question):
+    """Risk level of an option+question pair for promotion scoping ('low', 'medium', or 'high').
+    Fails closed to 'high' when option text is missing, when HIGH_RE matches option or question,
+    or when a non-low option or its question matches GONE_RE (irreversible actions undo cannot take back)."""
+    q = str(question or "")
+    if HIGH_RE.search(q) or not isinstance(option_text, str) or not option_text.strip():
+        return "high"
+    r = risk(option_text)
+    if r != "low" and (GONE_RE.search(option_text) or GONE_RE.search(q)):
+        return "high"
+    return r
+
+
+def _promo_choice_risk(r, prop):
+    """Risk level of a proposal's chosen option for promotion eligibility ('low', 'medium', or 'high')."""
+    choice_text = prop.get("choice")
+    if not isinstance(choice_text, str) or not choice_text.strip():
+        opts = r.get("options") if isinstance(r.get("options"), list) else []
+        idx = prop.get("index")
+        choice_text = opts[idx] if isinstance(idx, int) and not isinstance(idx, bool) and 0 <= idx < len(opts) else ""
+    return _promo_text_risk(choice_text, r.get("question"))
+
+
+def _promo_outcome_risk(r):
+    """Risk level of a carried-out decision's actual answer for scoping outcome evidence ('low', 'medium', or 'high')."""
+    return _promo_text_risk(picked(r) or r.get("answer"), r.get("question"))
+
+
+def _eval_promo_group(kind, repo, group_recs, by_id, reasked, s):
+    """Evaluate one (kind, repo) group per risk level (medium then low) for promotion eligibility. None if ineligible."""
+    agree: dict[str, list[int]] = {"low": [0, 0], "medium": [0, 0]}
+    auto_out: dict[str, list[int]] = {"low": [0, 0], "medium": [0, 0]}
+    known_by_risk: dict[str, list[dict[str, Any]]] = {"low": [], "medium": []}
+    for r in group_recs:
+        prop = r.get("proposal") if isinstance(r.get("proposal"), dict) else None
+        rid = r.get("id") if isinstance(r.get("id"), str) else None
+        prob = decisions._num(prop.get("prob")) if prop else None
+        bname = decisions.band(prob) if prob is not None else ("auto" if r.get("answer_via") == "auto" else None)
+        verdict = (by_id.get(reasked.get(rid)) if r.get("answer_via") in ("auto", "deadline") else r) if prop else None
+        if (prop and bname == "auto" and verdict is not None and verdict.get("answer") is not None
+                and isinstance(prop.get("index"), int) and not isinstance(prop["index"], bool)):
+            c_risk = _promo_choice_risk(r, prop)
+            if c_risk in PROMOTE_RISKS:
+                agree[c_risk][0] += 1
+                agree[c_risk][1] += int(verdict.get("choice") == prop["index"])
+        out_val = r.get("outcome")
+        if isinstance(out_val, str) and out_val in decisions.KNOWN_OUTCOMES:
+            o_risk = _promo_outcome_risk(r)
+            if o_risk in PROMOTE_RISKS:
+                known_by_risk[o_risk].append(r)
+                if bname == "auto":
+                    auto_out[o_risk][0] += 1
+                    auto_out[o_risk][1] += int(out_val in decisions.GOOD_OUTCOMES)
+    all_recent = [r for _, r in _recent_known_outcomes(group_recs)]
+    if len(all_recent) >= DEMOTE_WINDOW and sum(1 for r in all_recent if r["outcome"] in decisions.GOOD_OUTCOMES) / len(all_recent) < PROMOTE_BAR:
+        return None
+    for promo_risk in ("medium", "low"):
+        a_n, a_right = agree[promo_risk]
+        if a_n < GRADUATE or a_right / a_n < PROMOTE_BAR or _promo_covers(kind, repo, promo_risk, s):
+            continue
+        r_known = known_by_risk[promo_risk]
+        if len(r_known) < MIN_OUTCOMES:
+            continue
+        o_n = len(r_known)
+        o_good = sum(1 for r in r_known if r["outcome"] in decisions.GOOD_OUTCOMES)
+        ao_n, ao_good = auto_out[promo_risk]
+        if o_good / o_n < PROMOTE_BAR or (ao_n >= MIN_OUTCOMES and ao_good / ao_n < PROMOTE_BAR):
+            continue
+        r_recent = [r for _, r in _recent_known_outcomes(r_known)]
+        if sum(1 for r in r_recent if r["outcome"] in decisions.GOOD_OUTCOMES) / len(r_recent) < PROMOTE_BAR:
+            continue
+        return {
+            "kind": kind, "repo": repo, "risk": promo_risk,
+            "agree_n": a_n, "agree_right": a_right, "agree_rate": round(a_right / a_n, 3),
+            "outcome_n": o_n, "outcome_good": o_good, "outcome_rate": round(o_good / o_n, 3),
+        }
+    return None
+
+
+def promotion_candidates(recs=None, s=None, now=None):
+    """Eligible (kind, repo) promotion cases with both high agreement and high +24 h outcome evidence, respecting weekly cooldown."""
+    recs = decisions.load() if recs is None else recs
+    s = settings() if s is None else s
+    now_ts = time.time() if now is None else float(now)
+    never = set(_clean_never_promote(s.get("never_promote")))
+    audit_entries = audit_log()
+    reasked = {e["record"]: e.get("reasked_record") for e in audit_entries
+               if isinstance(e, dict) and e.get("undone") and isinstance(e.get("record"), str)
+               and isinstance(e.get("reasked_record"), str | type(None))}
+    valid_recs = [r for r in recs if isinstance(r, dict)]
+    blocked = _promo_blocked_scopes(valid_recs, audit_entries, now_ts)
+    by_id = {r["id"]: r for r in valid_recs if isinstance(r.get("id"), str) and r["id"]}
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    display_repo: dict[tuple[str, str], str] = {}
+    for r in valid_recs:
+        kind = r.get("kind")
+        repo = r.get("repo")
+        if (r.get("answer") is None or not isinstance(kind, str) or kind not in KINDS or kind in GATES
+                or kind in never or not isinstance(repo, str) or not repo.strip()):
+            continue
+        key = (kind, repo.strip().lower())
+        groups.setdefault(key, []).append(r)
+        display_repo[key] = repo.strip()
+    out: list[dict[str, Any]] = []
+    for key, group_recs in sorted(groups.items(), key=lambda kv: (kv[0][1], kv[0][0])):
+        if key in blocked:
+            continue
+        if cand := _eval_promo_group(key[0], display_repo[key], group_recs, by_id, reasked, s):
+            out.append(cand)
+    return out
+
+
+def promotion_text(cand):
+    """Desk item text and options for a weekly promotion case."""
+    label = KIND_LABELS.get(cand["kind"], cand["kind"])
+    return (
+        f"{cand['repo']}: I matched you {cand['agree_right']} of {cand['agree_n']} times on {label} "
+        f"({cand['kind']}, {cand['risk']} risk), and {cand['outcome_good']} of {cand['outcome_n']} advanced or merged. "
+        f"Let me take these, with a daily list?\n"
+        f"Options: Approve ({cand['risk']} risk) | Not yet | Never for this kind"
+    )
+
+
+def demotion_text(kind, repo, risk_, good, n):
+    """Desk round notice when Chief demotes a promoted kind after its last-10 outcome rate drops below the bar."""
+    label = KIND_LABELS.get(kind, kind)
+    return (
+        f"{repo}: Demoted {label} ({kind}, {risk_} risk) back to asking you — "
+        f"only {good} of the last {n} decisions advanced or merged.\n"
+        f"Options: Got it | Never for this kind"
+    )
+
+
+def propose_promotions(recs=None, s=None, ping=None, now=None):
+    """Send at most one desk item per eligible kind x repo (weekly cooldown), serialized under promotions_lock."""
+    with promotions_lock():
+        cands = promotion_candidates(recs=recs, s=s, now=now)
+        if not cands:
+            return []
+        if ping is None:
+            import greenlight  # noqa: PLC0415 - lazy import: greenlight reads config on load
+            ping = greenlight.ping
+        sent: list[dict[str, Any]] = []
+        for c in cands:
+            meta = {"promotion": {k: c[k] for k in ("kind", "repo", "risk", "agree_n", "agree_right", "outcome_n", "outcome_good")}}
+            res = ping(promotion_text(c), key=f"@promote:{c['kind']}:{c['repo']}", ws=(), kind="promotion",
+                       ask=True, dedupe=False, meta=meta, infer_ws=False)
+            if res:
+                sent.append(c | ({"record": res["asked"]} if isinstance(res, dict) and res.get("asked") else {}))
+        return sent
+
+
+def _settings_for_promo_edit(field):
+    """autonomy.json as written, keeping every key; ValueError when unreadable or `field` isn't a list."""
+    raw = _settings_for_edit()
+    if not isinstance(raw.get(field, []), list):
+        raise ValueError(f"autonomy.json {field} isn't a list; fix it by hand first")
+    return raw
+
+
+def _matches_promo_entry(e, slug, repo_l):
+    return _promo_valid(e) and decisions.slug(e["kind"]) == slug and e["repo"].strip().lower() == repo_l
+
+
+def approve_promotion(kind, repo, risk_, now=None, record_id=None):
+    """Persist an approved (kind, repo, risk) promotion to autonomy.json under settings_lock, preserving untouched entries."""
+    slug = decisions.slug(kind or "")
+    if slug not in KINDS or slug in GATES:
+        raise ValueError(f"promotion kind {kind!r} is not eligible")
+    if not isinstance(repo, str) or not repo.strip():
+        raise ValueError("promotion repo must be a non-empty string")
+    if risk_ not in PROMOTE_RISKS:
+        raise ValueError(f"promotion risk must be one of {', '.join(PROMOTE_RISKS)}")
+    clean_repo, repo_l = repo.strip(), repo.strip().lower()
+    now_ts = int(time.time() if now is None else now)
+    entry: dict[str, Any] = {"kind": slug, "repo": clean_repo, "risk": risk_, "approved_at": now_ts}
+    with settings_lock():
+        raw = _settings_for_promo_edit("promotions")
+        cur = [e for e in raw.get("promotions", []) if not _matches_promo_entry(e, slug, repo_l)]
+        cur.append(entry)
+        raw["promotions"] = cur
+        if isinstance(raw.get("never_promote"), list):
+            raw["never_promote"] = [k for k in raw["never_promote"] if not (isinstance(k, str) and decisions.slug(k) == slug)]
+        save_settings(raw)
+    audit({"act": "promote", "kind": slug, "repo": clean_repo, "risk": risk_}
+          | ({"ts": now_ts} if now is not None else {}) | ({"record": record_id} if record_id else {}))
+    diag.event("guard", guard="promotion", did="approved", ping_kind=slug, repo_h=diag.h(clean_repo))
+    return entry
+
+
+def never_promote(kind, repo=None, record_id=None, now=None):
+    """Remember 'never for this kind' in autonomy.json['never_promote'] under settings_lock, preserving untouched entries."""
+    slug = decisions.slug(kind or "")
+    if slug not in KINDS or slug in GATES:
+        raise ValueError(f"promotion kind {kind!r} is not eligible")
+    with settings_lock():
+        raw = _settings_for_promo_edit("never_promote")
+        cur = list(raw.get("never_promote", []))
+        if not any(isinstance(k, str) and decisions.slug(k) == slug for k in cur):
+            cur.append(slug)
+        raw["never_promote"] = sorted(cur) if all(isinstance(k, str) for k in cur) else cur
+        save_settings(raw)
+    clean_repo = repo.strip() if isinstance(repo, str) and repo.strip() else None
+    audit({"act": "promote_never", "kind": slug}
+          | ({"ts": int(now)} if now is not None else {}) | ({"repo": clean_repo} if clean_repo else {})
+          | ({"record": record_id} if record_id else {}))
+    diag.event("guard", guard="promotion", did="never", ping_kind=slug,
+               **({"repo_h": diag.h(clean_repo)} if clean_repo else {}))
+    return _clean_never_promote(raw["never_promote"])
+
+
+def _demote_and_audit(kind, repo, good=None, n=None, now=None, notified=None):
+    """Remove a promoted (kind, repo) from autonomy.json and log audit + diag. Returns (removed, audit_entry) or (None, None)."""
+    slug = decisions.slug(kind or "")
+    if not slug or not isinstance(repo, str) or not repo.strip():
+        return None, None
+    repo_l = repo.strip().lower()
+    removed = None
+    with settings_lock():
+        raw = _settings_for_promo_edit("promotions")
+        kept: list[Any] = []
+        for e in raw.get("promotions", []):
+            if _matches_promo_entry(e, slug, repo_l):
+                if removed is None:
+                    removed = {"kind": slug, "repo": e["repo"].strip(), "risk": e["risk"]}
+            else:
+                kept.append(e)
+        if removed is None:
+            return None, None
+        raw["promotions"] = kept
+        save_settings(raw)
+    ev: dict[str, Any] = {"act": "demote", "kind": slug, "repo": removed["repo"], "risk": removed["risk"]}
+    if now is not None:
+        ev["ts"] = int(now)
+    if notified is not None:
+        ev["notified"] = bool(notified)
+    good_ok = isinstance(good, int) and not isinstance(good, bool)
+    n_ok = isinstance(n, int) and not isinstance(n, bool) and n > 0
+    if good_ok and n_ok:
+        ev |= {"outcome_good": good, "outcome_n": n, "outcome_rate": round(good / n, 3)}
+    entry = audit(ev)
+    diag.event("guard", guard="promotion", did="demoted", ping_kind=slug, repo_h=diag.h(removed["repo"]),
+               **({"n": n} if n_ok else {}))
+    return removed, entry
+
+
+def demote_promotion(kind, repo, good=None, n=None, now=None):
+    """Remove a promoted (kind, repo) from autonomy.json['promotions'] under settings_lock. Returns the removed entry or None."""
+    return _demote_and_audit(kind, repo, good=good, n=n, now=now)[0]
+
+
+def close_open_promotions(kind, exclude_id=None, resolve=None, *, recs=None):
+    """Close any other open promotion desk items for `kind` (called outside decisions.book after 'never for this kind')."""
+    slug = decisions.slug(kind or "")
+    if not slug:
+        return 0
+    src = decisions.load() if recs is None else recs
+    keys = [r["key"] for r in src if _is_open_safe(r) and r.get("kind") == "promotion"
+            and r.get("id") != exclude_id and isinstance(r.get("promotion"), dict)
+            and decisions.slug(r["promotion"].get("kind") or "") == slug and isinstance(r.get("key"), str) and r["key"]]
+    if not keys:
+        return 0
+    if resolve is None:
+        import greenlight  # noqa: PLC0415
+        resolve = greenlight.resolve
+    for k in dict.fromkeys(keys):
+        resolve(k, f"never promote {slug}")
+    return len(keys)
+
+
+def promotion_never_kind(rec_kind, meta, choice_idx):
+    """Slugged kind to close open siblings for when `choice_idx` is 'Never for this kind', else None."""
+    if not isinstance(meta, dict) or not isinstance(meta.get("kind"), str):
+        return None
+    if (rec_kind == "promotion" and choice_idx == 2) or (rec_kind == "demotion" and choice_idx == 1):
+        return decisions.slug(meta["kind"]) or None
+    return None
+
+
+def promotion_said(rec_kind, meta, choice_idx):
+    """Confirmation text for a promotion or demotion option pick, or None if not a handled option."""
+    if not isinstance(meta, dict):
+        return None
+    kind, repo, risk_ = meta.get("kind"), meta.get("repo"), meta.get("risk")
+    slug = decisions.slug(kind) if isinstance(kind, str) and kind else ""
+    if slug not in KINDS or slug in GATES or not isinstance(repo, str) or not repo.strip():
+        return None
+    clean_repo = repo.strip()
+    if rec_kind == "promotion":
+        if choice_idx == 0 and risk_ in PROMOTE_RISKS:
+            return f"Approved: Chief will handle {slug} ({risk_} risk) in {clean_repo}."
+        if choice_idx == 1:
+            return f"Noted: keeping {slug} in {clean_repo} manual for now."
+        if choice_idx == 2:
+            return f"Remembered: won't propose {slug} promotions again."
+    elif rec_kind == "demotion":
+        if choice_idx == 0:
+            return f"Noted: {slug} in {clean_repo} stays manual."
+        if choice_idx == 1:
+            return f"Remembered: won't propose {slug} promotions again."
+    return None
+
+
+def apply_promotion_choice(meta, choice_idx, *, rec_kind="promotion", record_id=None, now=None):
+    """Apply a user's option pick on a promotion or demotion desk item. Returns (said, close_never_kind)."""
+    said = promotion_said(rec_kind, meta, choice_idx)
+    if said is None:
+        return None, None
+    kind, repo = meta["kind"], meta["repo"]
+    if rec_kind == "promotion":
+        if choice_idx == 0:
+            approve_promotion(kind, repo, meta["risk"], now=now, record_id=record_id)
+            return said, None
+        if choice_idx == 1:
+            risk_ = meta.get("risk")
+            audit({"act": "promote_defer", "kind": decisions.slug(kind), "repo": repo.strip()}
+                  | ({"risk": risk_} if risk_ in PROMOTE_RISKS else {})
+                  | ({"ts": int(now)} if now is not None else {}) | ({"record": record_id} if record_id else {}))
+            return said, None
+        never_promote(kind, repo=repo, record_id=record_id, now=now)
+        return said, decisions.slug(kind)
+    if choice_idx == 1:
+        never_promote(kind, repo=repo, record_id=record_id, now=now)
+        return said, decisions.slug(kind)
+    return said, None
+
+
+def apply_promotion_answers(resolve=None, now=None):
+    """Idempotently apply any answered promotion/demotion records not yet marked did='done', one transaction per record."""
+    now_ts = int(time.time() if now is None else now)
+    pending = [(idx, r) for idx, r in enumerate(decisions.load())
+               if isinstance(r, dict) and isinstance(r.get("id"), str) and r["id"]
+               and r.get("kind") in ("promotion", "demotion") and r.get("answer") is not None and not r.get("did")
+               and not r.get("closed")]
+    pending.sort(key=lambda pair: _promo_sort_key(pair[1], pair[0]))
+    pending_ids = [r["id"] for _, r in pending]
+    applied: list[str] = []
+    for rid in pending_ids:
+        never_kind = None
+        with decisions.book() as recs:
+            r = next((x for x in recs if isinstance(x, dict) and x.get("id") == rid), None)
+            if not r or r.get("answer") is None or r.get("did") or r.get("closed"):
+                continue
+            rk, c = r.get("kind"), r.get("choice")
+            meta = r.get(rk) if rk in ("promotion", "demotion") else None
+            if not isinstance(meta, dict) or not isinstance(c, int) or isinstance(c, bool):
+                continue
+            said, never_kind = apply_promotion_choice(meta, c, rec_kind=rk, record_id=rid, now=now_ts)
+            if said is None:
+                continue
+            r["did"], r["did_at"] = "done", now_ts
+            applied.append(said)
+        if never_kind:
+            close_open_promotions(never_kind, exclude_id=rid, resolve=resolve)
+    return applied
+
+
+def _valid_unnotified_demote(ev):
+    """Whether an audit entry is a well-formed unnotified demotion safe to retry."""
+    return (isinstance(ev, dict) and ev.get("act") == "demote" and ev.get("notified") is False
+            and isinstance(ev.get("id"), str) and bool(ev["id"]) and _promo_scope_key(ev) is not None)
+
+
+def _send_demotion_notice(ev, ping, *, existing_keys=None):
+    """Deliver a demotion notice for audit entry `ev` and mark `notified=True` on success. Returns info dict or None."""
+    kind, repo = decisions.slug(ev["kind"]), ev["repo"].strip()
+    risk_ = ev["risk"] if ev.get("risk") in PROMOTE_RISKS else "low"
+    raw_good, raw_n = decisions._num(ev.get("outcome_good")), decisions._num(ev.get("outcome_n"))
+    good = int(raw_good) if raw_good is not None and raw_good >= 0 else 0
+    n = int(raw_n) if raw_n is not None and raw_n >= 1 else DEMOTE_WINDOW
+    ts = int(decisions._num(ev.get("ts")) or time.time())
+    key = f"@demote:{kind}:{repo}:{ts}"
+    info: dict[str, Any] = {"kind": kind, "repo": repo, "risk": risk_, "outcome_good": good, "outcome_n": n,
+                            "outcome_rate": round(good / n, 3)}
+    if existing_keys is not None and key in existing_keys:
+        amend_audit(ev["id"], notified=True)
+        return info
+    if ping is None:
+        import greenlight  # noqa: PLC0415
+        ping = greenlight.ping
+    meta = {"demotion": {"kind": kind, "repo": repo, "risk": risk_, "outcome_good": good, "outcome_n": n}}
+    res = ping(demotion_text(kind, repo, risk_, good, n), key=key,
+               ws=(), kind="demotion", ask=True, dedupe=False, meta=meta, infer_ws=False)
+    if not res:
+        return None
+    rec_id = res.get("asked") if isinstance(res, dict) else None
+    amend_audit(ev["id"], notified=True, **({"record": rec_id} if rec_id else {}))
+    if rec_id:
+        info["record"] = rec_id
+    return info
+
+
+def check_demotions(recs=None, s=None, ping=None, now=None):
+    """Demote any promoted (kind, repo) whose last DEMOTE_WINDOW known outcomes dropped below PROMOTE_BAR,
+    requiring at least one post-approval outcome when approved_at is set, and retrying unnotified demotions."""
+    with promotions_lock():
+        cur_recs = decisions.load() if recs is None else recs
+        valid_recs = [r for r in cur_recs if isinstance(r, dict)]
+        existing_keys = {r["key"] for r in valid_recs if r.get("kind") == "demotion" and isinstance(r.get("key"), str)}
+        demoted: list[dict[str, Any]] = [
+            sent for ev in audit_log() if _valid_unnotified_demote(ev)
+            and (sent := _send_demotion_notice(ev, ping, existing_keys=existing_keys)) is not None
+        ]
+        cur_s = settings() if s is None else s
+        promos = _live_promotions(cur_s.get("promotions"))
+        if not promos:
+            return demoted
+        now_ts = int(time.time() if now is None else now)
+        for entry in promos:
+            kind, repo, max_rank = entry["kind"], entry["repo"], _RISK_RANK[entry["risk"]]
+            repo_l = repo.lower()
+            matched = [r for r in valid_recs if r.get("kind") == kind and isinstance(r.get("repo"), str)
+                       and r["repo"].strip().lower() == repo_l
+                       and _RISK_RANK.get(_promo_outcome_risk(r), 99) <= max_rank]
+            window = _recent_known_outcomes(matched)
+            if len(window) < DEMOTE_WINDOW:
+                continue
+            approved_at = entry.get("approved_at")
+            if isinstance(approved_at, int) and not any(key[0] >= approved_at * 1_000_000_000 for key, _ in window):
+                continue
+            good = sum(1 for _, r in window if r["outcome"] in decisions.GOOD_OUTCOMES)
+            if good / len(window) >= PROMOTE_BAR:
+                continue
+            removed, ev = _demote_and_audit(kind, repo, good=good, n=len(window), now=now_ts, notified=False)
+            if removed and ev and (sent := _send_demotion_notice(ev, ping)) is not None:
+                demoted.append(sent)
+        return demoted
+
+
+def run_promotions(ping=None, resolve=None, now=None):
+    """Run one promotions cycle: apply pending answers, close orphaned never-promote items, check demotions, propose cases."""
+    applied = apply_promotion_answers(resolve=resolve, now=now)
+    never = settings().get("never_promote") or ()
+    if never:
+        snap = decisions.load()
+        for kind in never:
+            close_open_promotions(kind, resolve=resolve, recs=snap)
+    demoted = check_demotions(ping=ping, now=now)
+    proposed = propose_promotions(ping=ping, now=now)
+    return {"applied": applied, "demoted": demoted, "proposed": proposed}
+
+
 def report(s=None):
     s = settings() if s is None else s
     cal = calibrate()
@@ -1145,6 +1771,8 @@ def report(s=None):
     return {"auto": s["auto"], "deadline": s["deadline"], "deadline_kinds": deadline_kinds(s),
             "round_times": round_times(s), "round_tz": s.get("round_tz") or "",
             "gate": s["gate"], "loop_limit": s["loop_limit"],
+            "promotions": s["promotions"], "never_promote": s["never_promote"],
+            "promotion_candidates": promotion_candidates(s=s),
             "kinds": [{"kind": k, "eligible": k not in GATES, "opted": k in s["auto"] and k not in GATES,
                        **{f: cal.get(k, {}).get(f) for f in ("n", "right", "acc", "outcome_n", "outcome_rate")},
                        "bands": cal.get(k, {}).get("bands"),
@@ -1276,6 +1904,51 @@ def _cmd_set(opt):
     print(json.dumps(out))
 
 
+def _cmd_promotions(opt):
+    if opt("--run"):
+        res = run_promotions()
+        if opt("--json"):
+            return print(json.dumps(res, indent=1))
+        for s_line in res["applied"]:
+            print(f"applied: {s_line}")
+        for d in res["demoted"]:
+            print(f"demoted: {d['kind']} in {d['repo']} ({d['outcome_good']}/{d['outcome_n']} ok)")
+        for c in res["proposed"]:
+            print(f"proposed: {c['kind']} in {c['repo']} ({c['risk']} risk, {c['agree_right']}/{c['agree_n']} agree, {c['outcome_good']}/{c['outcome_n']} ok)")
+        return None
+    cur = settings()
+    data = {"promotions": cur["promotions"], "never_promote": cur["never_promote"], "candidates": promotion_candidates(s=cur)}
+    if opt("--json"):
+        return print(json.dumps(data, indent=1))
+    for p in data["promotions"]:
+        print(f"promoted: {p['kind']} in {p['repo']} ({p['risk']} risk)")
+    if data["never_promote"]:
+        print(f"never promote: {', '.join(data['never_promote'])}")
+    for c in data["candidates"]:
+        print(f"candidate: {c['kind']} in {c['repo']} ({c['risk']} risk) — {c['agree_right']}/{c['agree_n']} agree, {c['outcome_good']}/{c['outcome_n']} ok")
+    return None
+
+
+def _format_audit_what(e):
+    act_name = e.get("act")
+    if act_name == "auto":
+        return f"auto {e['kind']}: {e['choice']} (P {e['prob']}){' UNDONE' if e.get('undone') else ''}"
+    if act_name == "deadline":
+        return f"deadline {e['kind']}: {e['choice']}{' UNDONE' if e.get('undone') else ''}"
+    if act_name == "promote":
+        return f"promoted {e.get('kind')} in {e.get('repo')} ({e.get('risk')} risk)"
+    if act_name == "promote_defer":
+        return f"deferred promotion {e.get('kind')} in {e.get('repo')}"
+    if act_name == "promote_never":
+        return f"never promote {e.get('kind')}"
+    if act_name == "demote":
+        stats = f" ({e['outcome_good']}/{e['outcome_n']} ok)" if e.get("outcome_good") is not None and e.get("outcome_n") is not None else ""
+        return f"demoted {e.get('kind')} in {e.get('repo')}{stats}"
+    if e.get("why") == "loop":
+        return f"held {e.get('kind')}: loop ({e.get('count')} >= {e.get('limit')} on {e.get('step') or '?'})"
+    return f"held {e.get('kind')}: score {e.get('score')} < {e.get('threshold')}"
+
+
 def main():
     a = sys.argv[1:]
     flags: dict[str, Any] = {}
@@ -1317,21 +1990,15 @@ def main():
         if not pos:
             sys.exit("autonomy.py undo <audit id>")
         print(json.dumps(undo(pos[0])))
+    elif cmd == "promotions":
+        return _cmd_promotions(opt)
     elif cmd == "log":
         log = audit_log()
         if opt("--json"):
             return print(json.dumps(log, indent=1))
         for e in log:
             when = time.strftime("%Y-%m-%d %H:%M", time.localtime(e["ts"]))
-            if e.get("act") == "auto":
-                what = f"auto {e['kind']}: {e['choice']} (P {e['prob']}){' UNDONE' if e.get('undone') else ''}"
-            elif e.get("act") == "deadline":
-                what = f"deadline {e['kind']}: {e['choice']}{' UNDONE' if e.get('undone') else ''}"
-            elif e.get("why") == "loop":
-                what = f"held {e.get('kind')}: loop ({e.get('count')} >= {e.get('limit')} on {e.get('step') or '?'})"
-            else:
-                what = f"held {e.get('kind')}: score {e.get('score')} < {e.get('threshold')}"
-            print(f"{when}  {e['id']}  {what}  {' '.join(str(e.get('text', '')).split())[:70]}")
+            print(f"{when}  {e['id']}  {_format_audit_what(e)}  {' '.join(str(e.get('text', '')).split())[:70]}")
     else:  # settings
         r = report()
         if opt("--json"):

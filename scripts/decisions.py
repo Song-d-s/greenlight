@@ -584,6 +584,40 @@ def _claim_review_act(r, answer, via):
     return (r["id"], review_act, token), None
 
 
+def _apply_promotion_reply(r, answer, via):
+    """Apply a promotion or demotion option pick in place under decisions.book(). Returns (said, close_never_kind) or None."""
+    rk = r.get("kind")
+    if rk not in ("promotion", "demotion") or not isinstance(r.get(rk), dict):
+        return None
+    c = choice(r.get("options") or (), answer)
+    if c is None:
+        return None
+    import autonomy  # noqa: PLC0415
+    if r["answer"] is not None and r.get("did") == "done":
+        said = autonomy.promotion_said(rk, r[rk], c)
+        if said is None:
+            return None
+        return said, autonomy.promotion_never_kind(rk, r[rk], c)
+    if r.get("did"):
+        return None
+    said, never_kind = autonomy.apply_promotion_choice(r[rk], c, rec_kind=rk, record_id=r.get("id"))
+    if said is None:
+        return None
+    if r["answer"] is None:
+        settle(r, answer, via, now=False)
+    r["did"], r["did_at"] = "done", int(time.time())
+    return said, never_kind
+
+
+def _finish_promotion(promo_done):
+    """Post-lock cleanup after a promotion/demotion option pick: close sibling open promotions if 'never' was picked."""
+    rid, said, never_kind = promo_done
+    if never_kind:
+        import autonomy  # noqa: PLC0415
+        autonomy.close_open_promotions(never_kind, exclude_id=rid)
+    return rid, said
+
+
 def deliver(message):
     """The app's answer to a ping, recorded before any chat turn so the dashboard hears at once what became of it:
     {"did": "tick", "said", "agent"}: the tick carries it out, due now (agent: an agent gets work from it); {"did": "chief"}: Chief
@@ -594,6 +628,7 @@ def deliver(message):
     message = reply_of(message)
     via, prefix = next(((v, p) for v, p in REPLY.items() if message.startswith(p)), (None, None))
     claimed_review = None
+    promo_done = None
     with book() as recs:
         hits = [r for r in recs if via and r["via"] == "ping" and message.startswith(f'{prefix}{r["question"]}")\n')]
         r = max(hits, key=lambda r: (is_open(r), r["ts"]), default=None)  # an open one first, then the newest
@@ -606,18 +641,26 @@ def deliver(message):
             return {"did": "stale", "why": why}
         if r["answer"] is None and r["closed"]:
             return {"did": "stale", "why": str(r["closed"]).removeprefix("resolved: ")}
+        if r.get("did") == "late":
+            return {"did": "stale", "why": "it was closed before you answered"}
         claimed_review, early = _claim_review_act(r, answer, via)
         if early is not None:
             return early
         if claimed_review is None:
-            tick = asks.by_tick(_pick(dict(r), answer)) and microtick.orchestrator_enabled()
-            if r["answer"] is None and not tick and (why := _stale_diagnostic(r)):
-                return {"did": "stale", "why": why}
-            if r["answer"] is None:  # else a retry of what's recorded: it stands, and runs once (run_answers claims it)
-                settle(r, answer, via, now=tick)
-            act = asks.chosen(r)
+            if (promo := _apply_promotion_reply(r, answer, via)) is not None:
+                promo_done = (r["id"], promo[0], promo[1])
+            else:
+                tick = asks.by_tick(_pick(dict(r), answer)) and microtick.orchestrator_enabled()
+                if r["answer"] is None and not tick and (why := _stale_diagnostic(r)):
+                    return {"did": "stale", "why": why}
+                if r["answer"] is None:  # else a retry of what's recorded: it stands, and runs once (run_answers claims it)
+                    settle(r, answer, via, now=tick)
+                act = asks.chosen(r)
     if claimed_review is not None:
         return _deliver_fleet_review(*claimed_review)
+    if promo_done is not None:
+        rid, said = _finish_promotion(promo_done)
+        return {"did": "tick", "id": rid, "said": said, "agent": False}
     if not tick:
         return {"did": "chief", "id": r["id"]}
     with contextlib.suppress(Exception):
@@ -633,14 +676,22 @@ def tick_answer(message):
     import microtick  # noqa: PLC0415
     message = reply_of(message)
     via, prefix = next(((v, p) for v, p in REPLY.items() if message.startswith(p)), (None, None))
-    if not via or not microtick.orchestrator_enabled():
+    if not via:
         return None
+    promo_done = None
     with book() as recs:
         hit = _quoted(message, prefix, recs)
-        if not hit or not is_open(hit[0]) or not asks.by_tick(_pick(dict(hit[0]), hit[1])):
+        if not hit or not is_open(hit[0]):
             return None
-        settle(hit[0], hit[1], via)
-        act = asks.chosen(hit[0])
+        if (promo := _apply_promotion_reply(hit[0], hit[1], via)) is not None:
+            promo_done = (hit[0]["id"], promo[0], promo[1])
+        else:
+            if not microtick.orchestrator_enabled() or not asks.by_tick(_pick(dict(hit[0]), hit[1])):
+                return None
+            settle(hit[0], hit[1], via)
+            act = asks.chosen(hit[0])
+    if promo_done is not None:
+        return _finish_promotion(promo_done)[1]
     return _said(act)
 
 
@@ -665,7 +716,7 @@ def heard(message, chat=None):
                     return None
                 late = not is_open(hit[0])
                 settle(hit[0], hit[1], via)
-                if late and hit[0].get("acts"):  # closed before you answered: Chief weighs it, the tick never carries it out
+                if late and (hit[0].get("acts") or hit[0].get("kind") in ("promotion", "demotion")):  # closed before you answered: never carried out
                     hit[0]["did"] = "late"
                 return hit[0]
             m = REPLY_RE.fullmatch(message)  # asked before this record existed: keep the answer anyway
@@ -1370,16 +1421,18 @@ def _out_bucket():
     return {"outcome_n": 0, "outcome_good": 0}
 
 
-def calibrate(recs=None):
+def calibrate(recs=None, *, verdicts=None):
     """Empirical agreement and outcome rates of decisions per kind and P band:
     {kind: {n, right, acc, outcome_n, outcome_good, outcome_rate, bands: {auto|suggest|ask: {n, right, acc}},
     outcome_bands: {auto|suggest|ask: {outcome_n, outcome_good, outcome_rate}}}}.
-    Right: you picked the proposed option. Outcome rate: (advanced + merged) / known outcomes."""
+    Right: you picked the proposed option. Outcome rate: (advanced + merged) / known outcomes.
+    verdicts: optional wider record list for resolving undo re-ask records when `recs` is a filtered subset."""
     recs = load() if recs is None else recs
     reasked = {e["record"]: e.get("reasked_record") for e in _read_strict(STATE / "autonomy.jsonl")  # unreadable: raises
                if e.get("undone") and isinstance(e.get("record"), str) and isinstance(e.get("reasked_record"), str | type(None))}
     recs = [r for r in recs if isinstance(r, dict)]
-    by_id = {r["id"]: r for r in recs if isinstance(r.get("id"), str) and r["id"]}
+    lookup = recs if verdicts is None else [r for r in verdicts if isinstance(r, dict)]
+    by_id = {r["id"]: r for r in lookup if isinstance(r.get("id"), str) and r["id"]}
     out: dict[str, dict[str, Any]] = {}
     for r in recs:
         if r.get("answer") is None or not isinstance(r.get("kind"), str) or not r["kind"]:
