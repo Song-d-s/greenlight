@@ -370,8 +370,9 @@ final class UITestServer {
     }
 
     /// A Center window's chat as it's laid out: in its pane (under the pane's 1px edge) or its own window, hidden or not, and how many
-    /// controls its header and footer hold (SwiftUI's KeyViewProxy: footer model, Start over, Context).
+    /// controls its header and footer hold (SwiftUI's KeyViewProxy: footer model, Context, Clear).
     static func chatState(_ c: Core, _ chat: NSView, slot: NSView, hidden: Bool, shown: Bool, win: NSWindow?) -> [String: Any] {
+        chat.layoutSubtreeIfNeeded()  // flush pending SwiftUI re-renders (e.g., look or voice mode switches) before reading KeyViewProxy frames
         let edge = slot.subviews.first { $0 is NSBox }
         let knobs = chat.subviews.filter { k in
             String(describing: type(of: k)) == "KeyViewProxy" && (chat.isFlipped ? k.frame.minY : chat.bounds.height - k.frame.maxY) < DS.Layout.barHeight
@@ -381,9 +382,11 @@ final class UITestServer {
         }.sorted { $0.frame.minX < $1.frame.minX }
         let footerFits = footer.allSatisfy { $0.frame.minX >= 0 && $0.frame.maxX <= chat.bounds.width }
             && zip(footer, footer.dropFirst()).allSatisfy { $0.0.frame.maxX <= $0.1.frame.minX }
+        let footerFrames = footer.map { [Int($0.frame.minX.rounded()), Int($0.frame.minY.rounded()), Int($0.frame.width.rounded()), Int($0.frame.height.rounded())] }
         return ["hidden": hidden, "out": c.chatOut, "shown": shown, "inPane": chat.superview === slot, "paneHidden": slot.isHidden,
                 "paneWidth": Int(slot.frame.width), "chatWidth": Int(chat.frame.width), "edgeWidth": edge.map { Int($0.frame.width) } ?? 0,
-                "headerKnobs": knobs.count, "footerControls": footer.count, "footerFits": footerFits,
+                "headerKnobs": knobs.count, "footerControls": footer.count, "footerFits": footerFits, "footerFrames": footerFrames,
+                "ctxOpen": c.ctxOpen, "chatEpoch": c.chatEpoch,
                 "resetComplete": c.msgs.first?.text.hasPrefix("Context cleared. New conversation.") == true
                     && c.context == 0 && c.clearingCount(on: c.chatHost) == 0,
                 "missed": c.missed, "hint": c.hint,
@@ -832,7 +835,7 @@ final class UITestServer {
                 guard let c = target == "dashboard" ? app.greenlight : l1(target, app: app)?.c else {
                     return done(["ok": false, "error": "no chat: \(target)"])
                 }
-                let tip = req["on"] as? Bool == true ? ChatView.newTip : ""
+                let tip = req["on"] as? Bool == true ? ChatFooterBar.clearTip : ""
                 c.hint = tip
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                     app.tab.orderOut(nil)  // the OS pointer is elsewhere; keep the visual state through the screenshot
