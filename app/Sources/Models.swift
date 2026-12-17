@@ -205,15 +205,22 @@ struct AwayHours: Equatable {
         return AwayHours(enabled: enabled, startMinutes: start, endMinutes: end, interruptKinds: kinds)
     }
 
+    /// True when away hours are enabled with a non-empty window (`start != end`).
+    var isActive: Bool { enabled && Self.clampMinutes(startMinutes) != Self.clampMinutes(endMinutes) }
+
+    /// True when `minutes` (0..<1440) falls in `[start, end)`. Equal start and end never hold banners.
+    func isAway(minutes raw: Int) -> Bool {
+        guard isActive else { return false }
+        let s = Self.clampMinutes(startMinutes), e = Self.clampMinutes(endMinutes)
+        let m = Self.clampMinutes(raw)
+        return s < e ? (m >= s && m < e) : (m >= s || m < e)
+    }
+
     /// True when `now` falls in `[start, end)` in `calendar`'s local timezone.
     /// Wraps past midnight when `start > end` (e.g. 23:00–07:00). Equal start and end never hold banners.
     func isAway(at now: Date = Date(), calendar: Calendar = .current) -> Bool {
-        guard enabled else { return false }
-        let s = Self.clampMinutes(startMinutes), e = Self.clampMinutes(endMinutes)
-        guard s != e else { return false }
         let comps = calendar.dateComponents([.hour, .minute], from: now)
-        let m = (comps.hour ?? 0) * 60 + (comps.minute ?? 0)
-        return s < e ? (m >= s && m < e) : (m >= s || m < e)
+        return isAway(minutes: (comps.hour ?? 0) * 60 + (comps.minute ?? 0))
     }
 
     /// True when this ping kind bypasses away hours and banners immediately.
@@ -262,6 +269,16 @@ struct HeldBanner {
     var roundMeta: [String: Any]? = nil  // a Desk round's {slot, settled}, so a replayed banner opens #dq on that round (#688)
     var workspaces: [String]? = nil  // workspace names or paths for project-scoped replay (#664)
     var pingHost: String? = nil  // host whose workspaces `workspaces` belong to (#664)
+    var openChat = false  // a brief banner: clicking opens Center's chat (#645)
+}
+
+/// Chief's morning brief or end-of-day handoff returned by scripts/brief.py (#645).
+struct BriefPayload: Codable, Equatable {
+    let kind: String
+    let headline: String
+    let markdown: String
+    let spoken: String
+    let empty: Bool
 }
 /// An answer on its way (Core.answer): the dashboard's rows hear when it lands or fails.
 struct Answering { let q: Question; let text: String; var recorded = false; weak var owner: Core? = nil }  // recorded: decisions.py already holds this answer (its record id); owner: Core holding `q` when another window's Chief runs the reply
