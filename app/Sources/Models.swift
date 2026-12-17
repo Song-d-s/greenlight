@@ -119,6 +119,12 @@ struct Question: Codable, Identifiable {
     /// A ping's answer on its way to its host (#643), saved so a quit before decisions.answer returns doesn't lose the question: the
     /// next launch asks that host (Core.reconcileSending) and reopens it, with its hold, if its decision is still open. Nil once settled.
     var sending: PendingAnswer? = nil
+    /// All workspaces this question names (outbox `ws`, chat `[hexes:]` `rows`, or non-group `key`). Empty => belongs to no project.
+    var targetWorkspaces: [String] {
+        if let ws, !ws.isEmpty { return ws }
+        if let rows, !rows.isEmpty { return rows }
+        return about.map { [$0] } ?? []
+    }
 }
 struct PendingAnswer: Codable, Equatable {
     var since: Date
@@ -253,9 +259,11 @@ struct HeldBanner {
     let ts: Date
     var budget = false  // a decision banner: spends the daily budget when it's finally shown, as it would have then (#644)
     var roundMeta: [String: Any]? = nil  // a Desk round's {slot, settled}, so a replayed banner opens #dq on that round (#688)
+    var workspaces: [String]? = nil  // workspace names or paths for project-scoped replay (#664)
+    var pingHost: String? = nil  // host whose workspaces `workspaces` belong to (#664)
 }
 /// An answer on its way (Core.answer): the dashboard's rows hear when it lands or fails.
-struct Answering { let q: Question; let text: String; var recorded = false }  // recorded: decisions.py already holds this answer (its record id)
+struct Answering { let q: Question; let text: String; var recorded = false; weak var owner: Core? = nil }  // recorded: decisions.py already holds this answer (its record id); owner: Core holding `q` when another window's Chief runs the reply
 
 /// autonomy.py's guess at a ping's answer: the option, how likely, and how many past answers of its kind (agree: picked it).
 struct Suggest: Codable { let choice: String; let prob: Double; let count: Int; let agree: Int }
@@ -390,6 +398,216 @@ func inScope(_ fresh: [String: String], _ pucks: [[String: Any]], _ scope: Strin
             && ((p["path"] as? String).map(paths.contains) == true || (p["repo"] as? String).map { !$0.isEmpty && repos.contains($0) } == true)
     }.compactMap { $0["name"] as? String })
     return (fresh.filter { shown.contains($0.key) }, fresh.filter { !shown.contains($0.key) })
+}
+
+// MARK: per-window project scoping for notifications (#664)
+
+/// A window's effective project filter for scoping notifications, pings, inbox, and glance.
+/// `paths == nil && repos == nil` means "All projects" (no filter: behaviour unchanged).
+struct ProjectScope: Equatable {
+    let paths: Set<String>?
+    let repos: Set<String>?
+    let dirs: [String]
+    var isAll: Bool { paths == nil && repos == nil }
+    static let all = ProjectScope(paths: nil, repos: nil, dirs: [])
+
+    func matches(path: String?, repo: String?) -> Bool {
+        if isAll { return true }
+        if let p = path, !p.isEmpty {
+            let norm = wsPath(p)
+            if let paths, paths.contains(norm) || paths.contains(p) { return true }
+            if dirs.contains(where: { d in let nd = wsPath(d); return !nd.isEmpty && (norm == nd || norm.hasPrefix(nd + "/")) }) { return true }
+        }
+        if let r = repo, !r.isEmpty, let repos, repos.contains(r) { return true }
+        return false
+    }
+}
+
+/// Builds a window's `ProjectScope` from its raw `only` pick, `projList`, and `savedProjects` (#664).
+/// Unions configured `savedProjects` repos/dirs so a pending host never wipes a saved project's scope, and falls open to
+/// `.all` while trees are unloaded/incomplete for No Man's Land (`""`) or entries whose paths/repos/dirs are still empty.
+func resolveProjectScope(only: [String]?, projList: [[String: Any]], savedProjects: [[String: Any]] = [],
+                         treesLoaded: Bool, hostsPending: Bool = false) -> ProjectScope {
+    guard !projList.isEmpty, let o = livePick(only, known: projList.compactMap { $0["id"] as? String }) else { return .all }
+    let ps = o.compactMap { id in projList.first { $0["id"] as? String == id } }
+    var savedByID = [String: [String: Any]]()
+    for p in savedProjects {
+        if let id = p["id"] as? String, !id.isEmpty, savedByID[id] == nil { savedByID[id] = p }
+    }
+    let paths = Set(ps.flatMap { ($0["paths"] as? [String] ?? []).map(wsPath) }.filter { !$0.isEmpty })
+    var repos = Set(ps.flatMap { $0["repos"] as? [String] ?? [] }.filter { !$0.isEmpty })
+    var dirSet = Set(ps.flatMap { ($0["dirs"] as? [String] ?? []).map(wsPath) }.filter { !$0.isEmpty })
+    for id in o where !id.isEmpty {
+        guard let sp = savedByID[id] else { continue }
+        for r in sp["repos"] as? [String] ?? [] where !r.isEmpty { repos.insert(r) }
+        for d in sp["dirs"] as? [String] ?? [] {
+            let nd = wsPath(d)
+            if !nd.isEmpty { dirSet.insert(nd) }
+        }
+    }
+    let dirs = dirSet.sorted()
+    let treesIncomplete = !treesLoaded || hostsPending
+    if treesIncomplete && (o.contains("") || (paths.isEmpty && repos.isEmpty && dirs.isEmpty)) { return .all }
+    return ProjectScope(paths: paths, repos: repos, dirs: dirs)
+}
+
+/// True when at least one active host's tree list is still missing or pending, so No Man's Land / empty scopes stay open (#664).
+func scopeHostsPending(treesObjPending: Bool, macSide: Bool, serverTrees: Bool, localTrees: Bool) -> Bool {
+    treesObjPending || !serverTrees || (macSide && !localTrees)
+}
+
+/// True once every active host has loaded board/tree facts (or the startup wait timed out),
+/// preventing cold-start away-hours leaks and premature suppression without deadlocking on an offline host (#664).
+func scopeInputsReady(hasNarrowed: Bool, projectsLoaded: Bool, macSide: Bool,
+                      serverBoard: Bool, serverTrees: Bool, serverTreesDone: Bool,
+                      localBoard: Bool, localTrees: Bool, localTreesDone: Bool,
+                      timedOut: Bool = false) -> Bool {
+    guard hasNarrowed else { return true }
+    if timedOut { return true }
+    let serverReady = serverTrees || (serverBoard && serverTreesDone)
+    let localReady = !macSide || localTrees || (localBoard && localTreesDone)
+    return projectsLoaded && serverReady && localReady
+}
+
+/// An open window and its project scope, used to decide whether app-wide banners post and which window opens on click.
+struct OpenWindowScope: Equatable {
+    enum Target: Equatable {
+        case mainCenter
+        case l1(Int)
+        case terminal(Int)
+    }
+    let target: Target
+    let scope: ProjectScope
+}
+
+/// True when a puck or tree row lives on `pingHost` (matches `askedHere` in dashboard.html and `askedKey` in MenuBarPopover.swift).
+func puckMatchesHost(_ row: [String: Any], pingHost: String?, defaultHost: String = host) -> Bool {
+    guard let ph = pingHost, !ph.isEmpty else { return true }
+    if let rh = row["_runHost"] as? String, !rh.isEmpty { return sameHost(rh, ph) }
+    return sameHost(ph, defaultHost)
+}
+
+/// Maps normalized worktree paths to their ADE repo name from `trees`, filtered by `pingHost` when specified.
+func treeRepoMap(_ trees: [[String: Any]], pingHost: String? = nil, defaultHost: String = host) -> [String: String] {
+    var out = [String: String]()
+    for t in trees {
+        guard puckMatchesHost(t, pingHost: pingHost, defaultHost: defaultHost),
+              let p = t["path"] as? String, !p.isEmpty,
+              let r = t["project"] as? String, !r.isEmpty else { continue }
+        out[wsPath(p)] = r
+    }
+    return out
+}
+
+/// Resolves workspace names or POSIX paths against snapshot pucks and trees on `pingHost`.
+/// Empty result means the ping belongs to no known project ("show everywhere").
+func resolvePingWorkspaces(ws: [String]?, pingHost: String? = nil, pucks: [[String: Any]], trees: [[String: Any]] = [],
+                           defaultHost: String = host) -> [(path: String?, repo: String?)] {
+    guard let ws, !ws.isEmpty else { return [] }
+    let treeRepoByPath = treeRepoMap(trees, pingHost: pingHost, defaultHost: defaultHost)
+    var out = [(path: String?, repo: String?)]()
+    for raw in ws {
+        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { continue }
+        if name.hasPrefix("/") {
+            let norm = wsPath(name)
+            let pMatch = pucks.first { wsPath($0["path"] as? String ?? "") == norm && puckMatchesHost($0, pingHost: pingHost, defaultHost: defaultHost) }
+            let repo = (pMatch?["repo"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? treeRepoByPath[norm]
+            out.append((norm, repo))
+            continue
+        }
+        let matchedPucks = pucks.filter { ($0["name"] as? String) == name && puckMatchesHost($0, pingHost: pingHost, defaultHost: defaultHost) }
+        if !matchedPucks.isEmpty {
+            for p in matchedPucks {
+                let path = (p["path"] as? String).flatMap { $0.isEmpty ? nil : wsPath($0) }
+                let repo = (p["repo"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? path.flatMap { treeRepoByPath[$0] }
+                if path != nil || repo != nil { out.append((path, repo)) }
+            }
+            continue
+        }
+        let matchedTrees = trees.filter { ($0["name"] as? String) == name && puckMatchesHost($0, pingHost: pingHost, defaultHost: defaultHost) }
+        for t in matchedTrees {
+            let path = (t["path"] as? String).flatMap { $0.isEmpty ? nil : wsPath($0) }
+            let repo = (t["project"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            if path != nil || repo != nil { out.append((path, repo)) }
+        }
+    }
+    return out
+}
+
+/// True when a ping for `ws` on `pingHost` belongs to `scope`. Pings with no resolvable workspace/project show everywhere.
+func scopeMatchesPing(ws: [String]?, pingHost: String? = nil, in scope: ProjectScope, pucks: [[String: Any]], trees: [[String: Any]] = [],
+                      defaultHost: String = host) -> Bool {
+    anyScopeMatchesPing(ws: ws, pingHost: pingHost, in: [scope], pucks: pucks, trees: trees, defaultHost: defaultHost)
+}
+
+/// True when at least one scope in `scopes` includes the ping (empty `scopes` falls open to avoid silent drops when unconfigured).
+func anyScopeMatchesPing(ws: [String]?, pingHost: String? = nil, in scopes: [ProjectScope], pucks: [[String: Any]], trees: [[String: Any]] = [],
+                         defaultHost: String = host) -> Bool {
+    if scopes.isEmpty || scopes.contains(where: \.isAll) { return true }
+    let targets = resolvePingWorkspaces(ws: ws, pingHost: pingHost, pucks: pucks, trees: trees, defaultHost: defaultHost)
+    if targets.isEmpty { return true }
+    return scopes.contains { scope in targets.contains { scope.matches(path: $0.path, repo: $0.repo) } }
+}
+
+/// Filters board pucks to the union of open windows' scopes (for app-wide Glance and Desk rounds).
+func appScopedPucks(_ pucks: [[String: Any]], scopes: [ProjectScope], trees: [[String: Any]] = [], defaultHost: String = host) -> [[String: Any]] {
+    if scopes.isEmpty || scopes.contains(where: \.isAll) { return pucks }
+    var treeRepoByHostPath = [String: String]()
+    for t in trees {
+        guard let p = t["path"] as? String, !p.isEmpty, let r = t["project"] as? String, !r.isEmpty else { continue }
+        let h = hostNorm((t["_runHost"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? defaultHost)
+        treeRepoByHostPath["\(h)\n\(wsPath(p))"] = r
+    }
+    return pucks.filter { p in
+        let path = (p["path"] as? String).flatMap { $0.isEmpty ? nil : wsPath($0) }
+        let h = hostNorm((p["_runHost"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? defaultHost)
+        let repo = (p["repo"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? path.flatMap { treeRepoByHostPath["\(h)\n\($0)"] }
+        return scopes.contains { $0.matches(path: path, repo: repo) }
+    }
+}
+
+private func openCenterWindows(_ openWindows: [OpenWindowScope]) -> [OpenWindowScope] {
+    openWindows.filter {
+        switch $0.target {
+        case .mainCenter, .l1: return true
+        case .terminal: return false
+        }
+    }
+}
+
+private func pickCenterTarget(from pool: [OpenWindowScope], keyTarget: OpenWindowScope.Target?) -> OpenWindowScope.Target? {
+    if let k = keyTarget, pool.contains(where: { $0.target == k }) { return k }
+    if pool.contains(where: { $0.target == .mainCenter }) { return .mainCenter }
+    return pool.first?.target
+}
+
+/// Picks which open Center window should open on a clicked notification banner (or take an inline banner reply).
+/// For project-bound pings: prefers a specifically-scoped matching Center window (key first, then main, then lowest L1 id),
+/// then an all-projects Center window (key first, then main, then lowest L1 id). For project-less pings: key, main, then lowest L1 id.
+func selectBannerTarget(ws: [String]?, pingHost: String? = nil, openWindows: [OpenWindowScope], keyTarget: OpenWindowScope.Target? = nil,
+                        pucks: [[String: Any]], trees: [[String: Any]] = [], defaultHost: String = host) -> OpenWindowScope.Target? {
+    let centers = openCenterWindows(openWindows)
+    let targets = resolvePingWorkspaces(ws: ws, pingHost: pingHost, pucks: pucks, trees: trees, defaultHost: defaultHost)
+    let matching: [OpenWindowScope] = targets.isEmpty ? centers : centers.filter { w in
+        w.scope.isAll || targets.contains { w.scope.matches(path: $0.path, repo: $0.repo) }
+    }
+    guard !matching.isEmpty else { return nil }
+    if !targets.isEmpty {
+        let specific = matching.filter { !$0.scope.isAll }
+        if !specific.isEmpty { return pickCenterTarget(from: specific, keyTarget: keyTarget) }
+    }
+    return pickCenterTarget(from: matching, keyTarget: keyTarget)
+}
+
+/// Picks which open Center window should open a clicked Desk round banner: prefers a window that actually has
+/// decisions waiting (key first, then main Center, then lowest L1 id), falling back to key / main / first L1.
+func selectRoundTarget(openWindows: [OpenWindowScope], keyTarget: OpenWindowScope.Target? = nil,
+                       decisionCountFor: (OpenWindowScope) -> Int) -> OpenWindowScope.Target? {
+    let centers = openCenterWindows(openWindows)
+    guard !centers.isEmpty else { return nil }
+    let withDecisions = centers.filter { decisionCountFor($0) > 0 }
+    return pickCenterTarget(from: withDecisions.isEmpty ? centers : withDecisions, keyTarget: keyTarget)
 }
 
 func ago(_ d: Date) -> String {

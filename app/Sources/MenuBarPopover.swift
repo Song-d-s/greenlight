@@ -195,7 +195,7 @@ final class Glance: ObservableObject {
 }
 
 /// A tap in the glance. The App closes the popover first, then acts (except toggles and inline answers).
-enum GlanceAction: Equatable { case filter(String), tasks, center, basement, voice, quiet, inbox, open(String), answered, quit }
+enum GlanceAction: Equatable { case filter(String), tasks, center, basement, voice, quiet, inbox, open(String), answer(UUID, String), quit }
 
 struct GlanceView: View {
     @ObservedObject var c: Core
@@ -205,10 +205,11 @@ struct GlanceView: View {
 
     var body: some View {
         let _ = c.look  // re-render when appearance, accent or text size flips while open
+        let visibleWaiting = c.appScopedWaiting
         VStack(alignment: .leading, spacing: DS.Space.s16) {  // sections parted by space, not lines (§4)
             strip
             if g.tasks.open > 0 { tasksRow.id(c.look) }
-            if let q = c.waiting.first { question(q, more: c.waiting.count - 1) }
+            if let q = visibleWaiting.first { question(q, more: visibleWaiting.count - 1) }
             else if let p = g.prompt { agentPrompt(p, more: g.promptMore) }
             if !g.meters.isEmpty { meters.id(c.look) }  // rows and bars keep their ink across a light/dark flip unless rebuilt (their data didn't change)
             triggers
@@ -285,7 +286,7 @@ struct GlanceView: View {
 
     @ViewBuilder func answers(_ q: Question, _ opts: [String]) -> some View {
         ForEach(Array(opts.enumerated()), id: \.offset) { _, o in
-            AnswerChip(title: o, key: nil, likely: q.suggest?.choice == o) { c.recordPingOpen(q, via: "glance"); c.answer(q, o); act(.answered) }
+            AnswerChip(title: o, key: nil, likely: q.suggest?.choice == o) { act(.answer(q.id, o)) }
         }
         let open = glanceQuestionOpen(q)
         GlanceButton(title: open.title, glyph: "external") { c.recordPingOpen(q, via: "glance"); act(open.action) }

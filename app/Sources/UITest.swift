@@ -484,6 +484,10 @@ final class UITestServer {
                     "inboxOpen": app.greenlight.inboxOpen,
                     "inboxConfirm": app.greenlight.inboxConfirm,
                     "waitingCount": app.greenlight.waiting.count,
+                    "scopedWaitingCount": app.greenlight.scopedWaiting.count,
+                    "appScopedWaitingCount": app.greenlight.appScopedWaiting.count,
+                    "unread": app.greenlight.unread,
+                    "menuBarCount": app.menuBarBadgeCount,
                     "chatQuestions": app.greenlight.questions.filter { !$0.ping }.map { ["text": $0.text, "answer": $0.answer ?? ""] },
                     // the inbox's questions (key, asking host, auto answer, answer) and its keyboard controls (InboxOverlay~n)
                     "inbox": app.greenlight.questions.filter(\.ping).map { ["key": $0.key ?? "", "host": app.greenlight.askedOn($0),
@@ -775,6 +779,7 @@ final class UITestServer {
                       "termWindow": app.paletteTermWeb?.window.map { UITestServer.name($0, app) } ?? NSNull(),  // the Basement its tab items are
                       "pending": Dictionary(uniqueKeysWithValues: app.pendingPalette.map { (String($0.key), $0.value.count) })])
             case "lastBanner":  // the userInfo of the banner Core.notify would have posted last (none: --uitest posts no OS banner)
+                if req["clear"] as? Bool == true { app.greenlight.lastBanner = nil }
                 done(["ok": true, "info": app.greenlight.lastBanner ?? NSNull()])
             case "awayClock":  // [--hour H --minute M | --reset true] [--clearBanner true]: pin local clock for away-hours tests
                 if req["clearBanner"] as? Bool == true { app.greenlight.lastBanner = nil }
@@ -1504,9 +1509,11 @@ extension UITestServer {
     static var glanceWin: NSPanel?
     private func openGlance(_ app: App) {
         UITestServer.glanceWin?.orderOut(nil)
-        app.glance.update(asked: app.askedWorkspaces)
+        app.syncGlance()
         let host = NSHostingView(rootView: GlanceView(c: app.greenlight, v: app.greenlight.voice, g: app.glance) { [weak app] a in
-            if a != .quiet && a != .answered { UITestServer.glanceWin?.orderOut(nil) }  // a tap closes it, as it closes the popover
+            let keepOpen: Bool
+            switch a { case .quiet, .answer: keepOpen = true; default: keepOpen = false }
+            if !keepOpen { UITestServer.glanceWin?.orderOut(nil) }  // a tap closes it, as it closes the popover
             app?.glanceDid(a)
         })
         let p = NSPanel(contentRect: NSRect(origin: .zero, size: host.fittingSize), styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)

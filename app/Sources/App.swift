@@ -109,6 +109,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             }
         }
         greenlight.scope = { [weak self] in self?.pickScope }
+        greenlight.visibleScopes = { [weak self] in self?.openWindowScopes().map(\.scope) ?? [.all] }
+        greenlight.ownScope = { [weak self] in self.map { $0.projectScope(for: $0.mainOnly) } ?? .all }
+        greenlight.treesProvider = { [weak self] in self?.currentTrees ?? [] }
+        greenlight.scopeReady = { [weak self] in self?.isScopeReady ?? true }
         if !uitest {
             greenlight.showDockIcon()
             if greenlight.engine == "openai" { DispatchQueue.global().async { _ = openAIKey() } }  // the login shell it may run, before dictation waits on it (voice mode: Speech.warm)
@@ -156,10 +160,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         greenlight.reloadFluid = { [weak self] in self?.loadFluid() }
         greenlight.onAnswer = { [weak self] q, text, state, why in  // the rows it's about leave "needs you" now, and hear each step
             guard let self else { return }
-            let ws = q.ws ?? q.rows ?? q.about.map { [$0] } ?? []
+            let ws = q.targetWorkspaces
             if state == "failed" || state == "stale" {  // waiting again (or closed): the queue's list first, so its row is back with the word, not a tick later
-                let dq = self.greenlight.decisionsKey
-                if self.pushedDecisions != dq { self.pushedDecisions = dq; let d = self.greenlight.decisions; self.webs.forEach { $0.callJS("window.mc && mc.decisions", [d]) } }
+                self.pushDecisionsIfNeeded()
             }
             self.broadcastJS("window.mc && mc.answerState", [["id": q.id.uuidString, "ws": ws, "q": q.text, "text": text, "options": q.options, "state": state,
                                                               "why": why as Any? ?? NSNull()].merging(self.greenlight.hostFields(q)) { $1 }])
@@ -689,11 +692,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
 
     /// A round counts what the board and the outboxes hold: every host's snapshot is in (the server's and, macSide, this Mac's),
-    /// and each outbox has replayed its backlog (Core.deskReady).
+    /// each outbox has replayed its backlog, and narrowed windows have loaded their project list (Core.deskReady).
     var deskInputsReady: Bool {
-        Core.deskInputsReady(hostLocal: isLocalHost(host), macSide: macSide, serverBoard: serverSnapObj != nil, localBoard: localSnapObj != nil,
-                             serverOutbox: greenlight.outboxReplayed(host), localOutbox: greenlight.outboxReplayed("local"),
-                             reconciled: greenlight.sendsReconciled)
+        (!hasNarrowedOpenWindow || projectsLoaded)
+            && Core.deskInputsReady(hostLocal: isLocalHost(host), macSide: macSide, serverBoard: serverSnapObj != nil, localBoard: localSnapObj != nil,
+                                    serverOutbox: greenlight.outboxReplayed(host), localOutbox: greenlight.outboxReplayed("local"),
+                                    reconciled: greenlight.sendsReconciled)
     }
 
     private func publishDashSnap(heartbeat: Bool = false) {
@@ -731,11 +735,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         // nil means the rows did not change. An empty array still clears every consumer.
         let rows = compact ? nil : (obj["pucks"] as? [[String: Any]] ?? [])
         let taskRows = compact ? nil : (obj["tasks"] as? [[String: Any]] ?? [])
-        glance.update(pucks: rows, usage: obj["usage"] as? [[String: Any]], tasks: taskRows, asked: askedWorkspaces)
+        updateDashboardWork(rows)
+        syncGlance(pucks: rows, usage: obj["usage"] as? [[String: Any]], tasks: taskRows, refreshPucks: rows != nil)
+        if rows != nil && (greenlight.inboxOpen || glancePop?.isShown == true) { greenlight.objectWillChange.send() }
         for w in webs where readyDash.contains(ObjectIdentifier(w)) {
             w.callJSRawJSON(compact ? "window.mc && mc.heartbeat" : "window.mc && mc.update", js)
         }
-        updateDashboardWork(rows)
     }
 
     /// A fresh greenlight scan, at launch and from the footer's ↻; the stream picks up the new last.json.
@@ -1481,6 +1486,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         let old = livePick(l.map(\.only) ?? mainOnly, known: nil), only = livePick(only, known: nil)  // none ticked is all: never stored empty
         if let l { l.only = only; saveL1s() } else { ud.set(only ?? [], forKey: "centerOnly") }
         syncL1(); syncDashPaths()
+        invalidateScopedSurfaces()
         guard only != old else { return }
         let list = effectiveProjList()
         let target = resolveProjectHost(only: live(only) ?? only, projList: list, savedProjects: savedProjects, repoHosts: repoHosts)
@@ -1520,6 +1526,89 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func picked(_ only: [String]?) -> [[String: Any]] { (only ?? []).compactMap { id in projList.first { $0["id"] as? String == id } } }
     /// The picked projects' "paths" or "repos"; nil: every project. Sorted: the tick compares it.
     func sel(_ only: [String]?, _ k: String) -> [String]? { only == nil ? nil : Array(Set(picked(only).flatMap { $0[k] as? [String] ?? [] })).sorted() }
+    var currentTrees: [[String: Any]] { (lastTreesObj?["trees"] as? [[String: Any]]) ?? [] }
+    /// Effective project filter for a window's raw `only` pick (#664). Falls back to `savedProjects` before trees load so narrowed windows stay scoped at launch.
+    func projectScope(for only: [String]?) -> ProjectScope {
+        let hostsPending = scopeHostsPending(treesObjPending: lastTreesObj?["hostsPending"] as? Bool ?? false,
+                                             macSide: macSide, serverTrees: serverTreesObj != nil, localTrees: localTreesObj != nil)
+        return resolveProjectScope(only: only, projList: effectiveProjList(), savedProjects: savedProjects,
+                                   treesLoaded: lastTreesObj != nil, hostsPending: hostsPending)
+    }
+    var mainCenterOpenBeforeHide = false
+    var mainBasementOpenBeforeHide = false
+    var closingTermWins = Set<Int>()
+    var isMainCenterOpen: Bool {
+        (windowLoaded && (window.isVisible || window.isMiniaturized) && !(fsShare?.host === window && !upstairs))
+            || viewWindows.values.contains { $0.isVisible || $0.isMiniaturized }
+    }
+    var isMainBasementOpen: Bool {
+        termWins[0].map { ($0.isVisible || $0.isMiniaturized) && !(fsShare?.host === $0 && upstairs) } == true
+    }
+    /// True when any currently open window (or fallback main Center) is narrowed to a subset of projects.
+    var hasNarrowedOpenWindow: Bool {
+        if mainOnly != nil { return true }
+        if l1s.values.contains(where: { $0.only != nil || ($0.down && $0.tid.flatMap(termOnly) != nil) }) { return true }
+        return termWins.keys.contains { !closingTermWins.contains($0) && termOnly($0) != nil }
+    }
+    /// True once project lists and board/tree facts are loaded for every active host (or no window is narrowed / wait timed out), preventing cold-start away-hours leaks (#664).
+    var isScopeReady: Bool {
+        scopeInputsReady(hasNarrowed: hasNarrowedOpenWindow, projectsLoaded: projectsLoaded, macSide: macSide,
+                         serverBoard: serverSnapObj != nil, serverTrees: serverTreesObj != nil, serverTreesDone: initialServerTreesDone,
+                         localBoard: localSnapObj != nil, localTrees: localTreesObj != nil, localTreesDone: initialLocalTreesDone,
+                         timedOut: Date().timeIntervalSince(greenlight.deskSince) >= Core.deskReadyWait)
+    }
+    /// Every currently open window and its project scope (for app-wide banners, menu bar count, glance, and click routing; #664).
+    /// When no window is visible at all (menu-bar-only mode), falls back to the main Center's selection so All-projects behaviour stays unchanged.
+    func openWindowScopes() -> [OpenWindowScope] {
+        var out = [OpenWindowScope]()
+        let hidden = NSApp?.isHidden == true
+        let mainCenterOpen = hidden ? mainCenterOpenBeforeHide : isMainCenterOpen
+        if mainCenterOpen {
+            out.append(OpenWindowScope(target: .mainCenter, scope: projectScope(for: mainOnly)))
+        }
+        for l in l1s.values.sorted(by: { $0.id < $1.id }) {
+            let centerScope = projectScope(for: l.only)
+            if l.down, let tid = l.tid, termWins[tid] != nil, !closingTermWins.contains(tid) {
+                let termScope = projectScope(for: termOnly(tid))
+                if termScope == centerScope {
+                    out.append(OpenWindowScope(target: .l1(l.id), scope: centerScope))
+                } else {
+                    out.append(OpenWindowScope(target: .terminal(tid), scope: termScope))
+                }
+            } else {
+                out.append(OpenWindowScope(target: .l1(l.id), scope: centerScope))
+            }
+        }
+        let mainBasementOpen = hidden ? mainBasementOpenBeforeHide : isMainBasementOpen
+        if mainBasementOpen {
+            out.append(OpenWindowScope(target: .terminal(0), scope: projectScope(for: termOnly(0))))
+        }
+        for wid in termWins.keys.sorted() where wid != 0 && basementOwner(wid) == nil && !closingTermWins.contains(wid) {
+            out.append(OpenWindowScope(target: .terminal(wid), scope: projectScope(for: termOnly(wid))))
+        }
+        if out.isEmpty {
+            out.append(OpenWindowScope(target: .mainCenter, scope: projectScope(for: mainOnly)))
+        }
+        return out
+    }
+    /// Which Center window is currently key (or owns the key window), for banner click/reply tie-breaking.
+    func keyBannerTarget() -> OpenWindowScope.Target? {
+        guard let k = keyCenterWindow else { return nil }
+        if let l = l1Owning(k) { return .l1(l.id) }
+        return .mainCenter
+    }
+    func syncGlance(pucks rows: [[String: Any]]? = nil, usage: [[String: Any]]?? = nil, tasks: [[String: Any]]? = nil, refreshPucks: Bool = true) {
+        let scopes = openWindowScopes().map(\.scope)
+        let scoped = (refreshPucks || lastGlanceScopes != scopes) ? appScopedPucks(rows ?? greenlight.pucks, scopes: scopes, trees: currentTrees) : nil
+        lastGlanceScopes = scopes
+        glance.update(pucks: scoped, usage: usage, tasks: tasks, asked: appScopedAskedWorkspaces)
+    }
+    func invalidateScopedSurfaces() {
+        pushedBell = ""; pushedDecisions = ""; pushedDecisionsSig = ""
+        for l in l1s.values { l.pushedDecisions = ""; l.pushedDecisionsSig = "" }
+        syncGlance()
+        greenlight.objectWillChange.send()
+    }
     var l1Paths: [String]? { sel(l1Only, "paths") }
     var l1Repos: [String]? { sel(l1Only, "repos") }  // the dashboard matches them against its own fresh trees: l1Paths is only as new as the last trees
     func canShowDash(for web: WKWebView) -> Bool { canShowDashboard(only: l1(web).map(\.only) ?? mainOnly, projectsLoaded: projectsLoaded) }
@@ -1574,6 +1663,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         projectsLoaded = true
         syncL1()
         syncDashPaths()
+        invalidateScopedSurfaces()
         syncHostForActiveWindows(clearOnChange: false)
         ensureLocalDashIfNeeded()
     }
@@ -1611,7 +1701,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     final class L1 {
         let id: Int, w: NSWindow, web: WKWebView, c: Core, chat: NSHostingView<ChatView>, split = Split(), floor = FloorState(), slot = App.chatPane()
-        var only: [String]?, picked = [String](), pickOpen = false, pushedRepos = "", pushedChat = ""
+        var only: [String]?, picked = [String](), pickOpen = false, pushedRepos = "", pushedChat = "", pushedDecisions = "", pushedDecisionsSig = ""
         var chatWin: NSWindow?  // its chat's own window, once popped out
         /// Its chat pane hidden (the page's chat toggle, ⌘⇧C), as the main window's chatHidden.
         var chatHidden: Bool { didSet { ud.set(chatHidden, forKey: App.L1.hiddenKey(id)) } }
@@ -1645,6 +1735,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         c.follow(greenlight)
         c.$hint.receive(on: RunLoop.main).sink { [weak self, weak c] t in if let self, let c { self.hint(t, from: c) } }.store(in: &c.subs)  // its hover hints, by the cursor too
         c.scope = { [weak self, weak l] in l.flatMap { self?.scope($0.only) } }
+        c.visibleScopes = { [weak self] in self?.openWindowScopes().map(\.scope) ?? [.all] }
+        c.ownScope = { [weak self, weak l] in guard let self, let l else { return .all }; return self.projectScope(for: l.only) }
+        c.treesProvider = { [weak self] in self?.currentTrees ?? [] }
+        c.scopeReady = { [weak self] in self?.isScopeReady ?? true }
+        c.onAnswer = { [weak self, weak l] q, text, state, why in
+            guard let self, let l else { return }
+            let ws = q.targetWorkspaces
+            if state == "failed" || state == "stale" { self.pushDecisionsIfNeeded() }
+            l.web.callJS("window.mc && mc.answerState", [["id": q.id.uuidString, "ws": ws, "q": q.text, "text": text, "options": q.options, "state": state,
+                                                          "why": why as Any? ?? NSNull()].merging(l.c.hostFields(q)) { $1 }])
+        }
         c.popoverShown = { [weak l] in NSApp.isActive && l?.chatShown == true }  // as the main chat's: on screen while you're in the app is seen
         c.popChat = { [weak self, weak l] out in if let l { self?.popChat(l, out: out) } }
         c.light = { [weak self, weak l] names, open in
@@ -1671,7 +1772,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             if let l = l1s[id] { l1Down(l, to: f) } }
         floorGo[ObjectIdentifier(w)] = (l.floor, go)
         floorBar(w, Floors(s: l.floor, look: greenlight.chromeLook, pick: { [weak self, weak l] in if let l { self?.l1Pick(in: l) } }, go: go))
-        l1s[id] = l; syncL1()
+        l1s[id] = l; syncL1(); invalidateScopedSurfaces()
         let sp = l.split
         sp.isVertical = true; sp.dividerStyle = .thin; sp.delegate = self
         l.slot.isHidden = l.chatHidden || c.chatOut
@@ -1757,6 +1858,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
     /// The close button: its conversation goes, with its transcript and its open questions in the decision record (chat.py new).
     func closeL1(_ l: L1) {
+        l.c.closed = true
+        l.c.abandonPendingAnswers(reason: "window closed before sending")
         l.c.queue = []; l.c.proc?.terminate(); l.c.run = nil  // its turn's late result writes nothing (onExit checks run)
         if !l.c.voice.idle { l.c.voice.stopAll() }
         l.c.recorder?.stop(); l.c.recorder = nil; l.c.recording = nil
@@ -1784,6 +1887,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         [App.L1.hiddenKey(l.id), Core.chatOutKey(l.id)].forEach { ud.removeObject(forKey: $0) }
         removeDashState(key: "l1:\(l.id)")
         closeL1Basement(l)
+        invalidateScopedSurfaces()
         scheduleSessionSave()
     }
 
@@ -2020,6 +2124,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         return true
     }
     func makeTermWindow(_ id: Int, only: [String]?) -> NSWindow {
+        closingTermWins.remove(id)
         let w = FloorWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 460), styleMask: [.titled, .closable, .miniaturizable, .resizable],
                             backing: .buffered, defer: false)
         w.title = "Terminal"
@@ -2064,6 +2169,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
     /// A terminal window's own pick, changed: window 0's in termOnly0, a New window's in its termWindows entry, no other window touched.
     func setTermOnly(_ wid: Int, _ only: [String]?) {
+        defer { invalidateScopedSurfaces() }
         if wid == 0 { return ud.set(livePick(only, known: nil), forKey: "termOnly0") }  // nil (all) removes it
         ud.set((ud.array(forKey: "termWindows") as? [[String: Any]] ?? []).map { d in
             guard d["id"] as? Int == wid else { return d }
@@ -2111,6 +2217,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// Red button on a window New window made: its shells' tmux sessions go, and so does the window.
     func closeTermWindow(_ wid: Int) {
         guard wid != 0, let w = termWins[wid], let web = w.contentView as? WKWebView else { return }
+        closingTermWins.insert(wid)
+        invalidateScopedSurfaces()
         web.callJS("window.term && term.closeAll", []) { [weak self] r, _ in
             guard let self else { return }
             for p in r as? [[String: Any]] ?? [] { self.endSession(p, wid: wid) }
@@ -2120,7 +2228,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             self.termSaveWork.removeValue(forKey: wid)?.cancel()
             self.lastSavedTermStateData.removeValue(forKey: wid)
             self.pendingPalette[wid] = nil
-            self.paintedWebs.remove(ObjectIdentifier(web)); self.termWins[wid] = nil; self.paneReplay.forget(wid, open: Set(self.termWins.keys)); self.pendingTermLaunch[wid] = nil; self.pendingFloor[wid] = nil; self.floors[wid] = nil; self.floorGo[ObjectIdentifier(w)] = nil; self.termBadges[wid] = nil
+            self.paintedWebs.remove(ObjectIdentifier(web)); self.termWins[wid] = nil; self.closingTermWins.remove(wid); self.paneReplay.forget(wid, open: Set(self.termWins.keys)); self.pendingTermLaunch[wid] = nil; self.pendingFloor[wid] = nil; self.floors[wid] = nil; self.floorGo[ObjectIdentifier(w)] = nil; self.termBadges[wid] = nil
             let n = self.termBadges.values.reduce(0, +); NSApp.dockTile.badgeLabel = n > 0 ? "\(n)" : nil
             ud.set((ud.array(forKey: "termWindows") as? [[String: Any]] ?? []).filter { $0["id"] as? Int != wid }, forKey: "termWindows")
             let url = self.termState(wid)
@@ -2128,6 +2236,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             web.configuration.userContentController.removeScriptMessageHandler(forName: "term")  // it holds the app, not the page, but the page would linger
             let oid = ObjectIdentifier(w); self.preZoomFrames[oid] = nil; self.preFullScreen[oid] = nil
             w.setFrameAutosaveName(""); NSWindow.removeFrame(usingName: "terminal-\(wid)"); w.close()  // the next New window may reuse this id
+            self.invalidateScopedSurfaces()
             self.scheduleSessionSave()
         }
     }
@@ -2948,12 +3057,46 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if w === window { hideFloaters() }
         return true
     }
-    func applicationDidBecomeActive(_ n: Notification) { adjustTickCadence(); if chatShown { greenlight.missed = 0 }; for l in l1s.values where l.chatShown { l.c.missed = 0 }; if window.isVisible { greenlight.unread = 0; tick(); raiseOrbs() } }
+    func applicationDidBecomeActive(_ n: Notification) {
+        adjustTickCadence()
+        if chatShown { greenlight.missed = 0 }
+        for l in l1s.values where l.chatShown { l.c.missed = 0 }
+        if (windowLoaded && window.isVisible) || l1s.values.contains(where: { $0.w.isVisible }) { greenlight.unread = 0; tick(); raiseOrbs() }
+    }
     func applicationDidResignActive(_ n: Notification) { adjustTickCadence() }
+    func applicationWillHide(_ n: Notification) {
+        mainCenterOpenBeforeHide = isMainCenterOpen
+        mainBasementOpenBeforeHide = isMainBasementOpen
+    }
+    func applicationDidUnhide(_ n: Notification) {
+        mainCenterOpenBeforeHide = false; mainBasementOpenBeforeHide = false
+    }
 
     private var tickInterval: TimeInterval = 0
     private var lastThemeVarsKey = "", lastThemeVarsVal = ""
     private var pushedBellSig = "", pushedDecisionsSig = ""
+    private var lastGlanceScopes = [ProjectScope]()
+
+    func pushDecisionsIfNeeded() {
+        let hasPendingApprovals = greenlight.msgs.contains { !$0.approvals.isEmpty && $0.decided == nil }
+        let dqSig = "\(greenlight.questionsRev):\(greenlight.pucksRev):\(greenlight.approvalsRev):\(greenlight.run != nil):\(greenlight.clearing != 0):\(greenlight.isClaude):\(greenlight.pendingRound?.slot ?? ""):\(host):\(greenlight.chatHost):\(pushedRepos)"
+        if pushedDecisions.isEmpty || hasPendingApprovals || pushedDecisionsSig != dqSig {
+            pushedDecisionsSig = dqSig
+            let d = greenlight.decisions(pingsFrom: nil)
+            let dq = Core.jsonKey(d)
+            if pushedDecisions != dq { pushedDecisions = dq; mainWebs.forEach { $0.callJS("window.mc && mc.decisions", [d]) } }
+        }
+        for l in l1s.values {
+            let lPending = l.c.msgs.contains { !$0.approvals.isEmpty && $0.decided == nil }
+            let lSig = "\(greenlight.questionsRev):\(greenlight.pucksRev):\(l.c.questionsRev):\(l.c.approvalsRev):\(l.c.run != nil):\(l.c.clearing != 0):\(l.c.isClaude):\(greenlight.pendingRound?.slot ?? ""):\(host):\(l.c.chatHost):\(l.pushedRepos)"
+            if l.pushedDecisions.isEmpty || lPending || l.pushedDecisionsSig != lSig {
+                l.pushedDecisionsSig = lSig
+                let d = l.c.decisions(pingsFrom: greenlight)
+                let dq = Core.jsonKey(d)
+                if l.pushedDecisions != dq { l.pushedDecisions = dq; l.web.callJS("window.mc && mc.decisions", [d]) }
+            }
+        }
+    }
 
     private func scheduleTickTimer(interval: TimeInterval) {
         guard tickInterval != interval else { return }
@@ -2998,24 +3141,21 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         wantTrees(.tick(every: !termLoaded ? .infinity : termWins.values.contains(where: \.isVisible) ? 30 : devDir == nil ? 60 : .infinity))
         if Date().timeIntervalSince(metricsAt) > 30 { askBridgeMetrics() }
         syncOrbs()
-        let bellSig = "\(greenlight.questionsRev):\(greenlight.inboxOpen):\(host):\(greenlight.chatHost)"
+        let scopes = openWindowScopes().map(\.scope)
+        if lastGlanceScopes != scopes { syncGlance() }
+        let bellSig = "\(greenlight.questionsRev):\(greenlight.pucksRev):\(greenlight.inboxOpen):\(host):\(greenlight.chatHost):\(pushedRepos)"
         if pushedBell.isEmpty || pushedBellSig != bellSig {
             pushedBellSig = bellSig
-            let bell = "\(greenlight.waiting.count), \(greenlight.inboxOpen), \(greenlight.askedJSON)"  // re-pushed whenever a question changes, not only the count
+            let mainCount = greenlight.scopedWaiting.count
+            let bell = "\(mainCount), \(greenlight.inboxOpen), \(greenlight.askedJSON)"  // re-pushed whenever a question changes, not only the count
             if pushedBell != bell {
                 pushedBell = bell
-                broadcastJS("window.mc && mc.bell", [greenlight.waiting.count, greenlight.inboxOpen, greenlight.asked])
-                glance.update(asked: askedWorkspaces)
+                broadcastJS("window.mc && mc.bell", [mainCount, greenlight.inboxOpen, greenlight.asked])
+                glance.update(asked: appScopedAskedWorkspaces)
                 let asked = askedWorkspaces.sorted(); termWebs.forEach { $0.callJS("window.term && term.asked", [asked]) }
             }
         }
-        let hasPendingApprovals = greenlight.msgs.contains { !$0.approvals.isEmpty && $0.decided == nil }
-        let dqSig = "\(greenlight.questionsRev):\(greenlight.approvalsRev):\(greenlight.run != nil):\(greenlight.clearing != 0):\(greenlight.isClaude):\(greenlight.pendingRound?.slot ?? ""):\(host):\(greenlight.chatHost)"
-        if pushedDecisions.isEmpty || hasPendingApprovals || pushedDecisionsSig != dqSig {
-            pushedDecisionsSig = dqSig
-            let dq = greenlight.decisionsKey  // the Decision Queue's pings and Chief approvals (⌘⇧U), re-pushed when any changes
-            if pushedDecisions != dq { pushedDecisions = dq; let d = greenlight.decisions; webs.forEach { $0.callJS("window.mc && mc.decisions", [d]) } }
-        }
+        pushDecisionsIfNeeded()
         let orb = greenlight.orbsHidden ? "0px" : "72px"  // the shelf keeps the orb's 56pt and some air clear at its right end
         if pushedOrb != orb { pushedOrb = orb; fluid.callJS("((v) => { document.documentElement.style.setProperty('--orb-w', v); window.render && render(); })", [orb]) }
         if !waitingDash.isEmpty || pushedRepos.isEmpty { syncDashPaths() }
@@ -3048,8 +3188,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         guard let b = item?.button else { return }
         // Touch the status item only on change: any menubar update keeps a full-screen window's title bar pinned down.
         let working = greenlight.run != nil
+        let badgeCount = menuBarBadgeCount
         let title = (devName.map { " " + ($0.count > 18 ? String($0.prefix(17)) + "…" : $0) } ?? "")  // a copy's item is named: the marks are all alike
-            + (greenlight.run.map { " " + fmt(Date().timeIntervalSince($0.start)) } ?? (greenlight.unread > 0 ? " \(greenlight.unread)" : ""))
+            + (greenlight.run.map { " " + fmt(Date().timeIntervalSince($0.start)) } ?? (badgeCount > 0 ? " \(badgeCount)" : ""))
         let key = "\(working)"
         if key != starKey {
             starKey = key
@@ -3118,7 +3259,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if let p = glancePop, p.isShown { p.performClose(nil); return }
         if shouldSuppressGlanceReopen(closedOnIconAt: glanceClosedOnIconAt) { glanceClosedOnIconAt = .distantPast; return }
         guard let b = item?.button else { return }
-        glance.update(asked: askedWorkspaces)
+        syncGlance()
         let p = NSPopover()
         p.behavior = .transient  // closes on a click outside and on Esc
         p.animates = greenlight.rideTime > 0  // Animations off: it appears and goes at once
@@ -3149,12 +3290,29 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     /// The workspaces waiting pings name: they count as needing you, as the dashboard lifts their hexes (mc.bell's asked).
     var askedWorkspaces: Set<String> { Set(greenlight.waiting.flatMap { q in (q.ws ?? []).map { askedKey($0, q.host) } }) }
+    /// Waiting pings scoped to the union of open windows' selected projects (for Glance counts; #664).
+    var appScopedAskedWorkspaces: Set<String> { Set(greenlight.appScopedWaiting.flatMap { q in (q.ws ?? []).map { askedKey($0, q.host) } }) }
+    /// Menu bar unread badge: scoped to waiting pings included by at least one open window (#664).
+    var menuBarBadgeCount: Int { min(greenlight.unread, greenlight.appScopedWaiting.count) }
 
     /// One tap in the glance: it closes, then this happens (Quiet and inline answers keep it open).
     func glanceDid(_ a: GlanceAction) {
         switch a {
         case .quiet: greenlight.quiet.toggle(); return
-        case .answered: glance.update(asked: askedWorkspaces); return
+        case .answer(let qid, let option):
+            if let q = greenlight.waiting.first(where: { $0.id == qid }) {
+                greenlight.recordPingOpen(q, via: "glance")
+                let targetCore: Core? = {
+                    guard q.ping else { return nil }
+                    if case let .l1(id) = selectBannerTarget(ws: q.targetWorkspaces, pingHost: greenlight.askedOn(q), openWindows: openWindowScopes(),
+                                                             keyTarget: keyBannerTarget(), pucks: greenlight.pucks, trees: currentTrees) {
+                        return l1s[id]?.c
+                    }
+                    return nil
+                }()
+                greenlight.answer(q, option, replyTo: targetCore)
+            }
+            syncGlance(); return
         default: break
         }
         closeGlance()
@@ -3171,10 +3329,22 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             let v = greenlight.voice
             if !v.on && !v.starting { setChat(hidden: false); NSApp.activate(ignoringOtherApps: true) }
             v.toggle()
-        case .inbox: greenlight.settingsOpen = false; greenlight.inboxOpen = true; show()
-        case .open(let name): greenlight.openPage(name)
+        case .inbox:
+            greenlight.settingsOpen = false
+            let ownIDs = Set(greenlight.scopedWaiting.map(\.id))
+            if greenlight.appScopedWaiting.contains(where: { !ownIDs.contains($0.id) }) { greenlight.inboxShowAll = true }
+            greenlight.inboxOpen = true
+            show()
+        case .open(let name):
+            if case let .l1(id) = selectBannerTarget(ws: [name], pingHost: nil, openWindows: openWindowScopes(), keyTarget: keyBannerTarget(), pucks: greenlight.pucks, trees: currentTrees),
+               let l = l1s[id] {
+                if l.down { l1Up(l) } else { presentWindow(l.w) }
+                l.c.openPage(name)
+            } else {
+                greenlight.openPage(name)
+            }
         case .quit: NSApp.terminate(nil)
-        case .quiet, .answered: break
+        case .quiet, .answer: break
         }
     }
 
@@ -3415,29 +3585,74 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             if let t = r as? UNTextInputNotificationResponse, !t.userText.isEmpty {
                 self.greenlight.recordPingOpen(info: info, via: "banner")
                 let qid = (info["questionID"] as? String).flatMap { UUID(uuidString: $0) }
+                let freeform = info["freeform"] as? Bool ?? false
+                // Only outbox pings (!freeform) route inline banner replies to a matching L1 Chief; freeform replies belong to Main Chief's own conversation.
+                let targetCore: Core? = {
+                    guard !freeform, case let .l1(id) = self.bannerTarget(for: info, qid: qid) else { return nil }
+                    return self.l1s[id]?.c
+                }()
                 self.greenlight.reply(to: info["text"] as? String ?? "", t.userText, questionID: qid,
-                                      freeform: info["freeform"] as? Bool ?? false)
+                                      freeform: freeform, replyTo: targetCore)
             } else { self.bannerClicked(info) }
         }
         done()
     }
 
-    /// A banner clicked (not replied to), by its userInfo: a Desk round, a Basement ping's pane, else the inbox in Center.
+    /// Resolves which open Center window should handle a banner click or inline reply (#664).
+    func bannerTarget(for info: [AnyHashable: Any], qid: UUID? = nil) -> OpenWindowScope.Target? {
+        if let sid = (info["session"] as? NSNumber)?.intValue, sid > 0, l1s[sid] != nil { return .l1(sid) }
+        let q = qid.flatMap { id in greenlight.questions.first { $0.id == id } }
+        let ws = (info["ws"] as? [String]).flatMap { $0.isEmpty ? nil : $0 } ?? q?.targetWorkspaces
+        let pingHost = (info["pingHost"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? q.map { greenlight.askedOn($0) }
+        return selectBannerTarget(ws: ws, pingHost: pingHost, openWindows: openWindowScopes(), keyTarget: keyBannerTarget(),
+                                  pucks: greenlight.pucks, trees: currentTrees)
+    }
+
+    /// A banner clicked (not replied to), by its userInfo: a Desk round, a Basement ping's pane, else the matching Center window's queue/inbox (#664).
     func bannerClicked(_ info: [AnyHashable: Any]) {
         greenlight.recordPingOpen(info: info, via: "banner")
-        if let round = info["round"] as? [String: Any] {
-            let slot = round["slot"] as? String ?? ""
-            openRound(settled: greenlight.roundBannerSettled(slot: slot, settled: (round["settled"] as? NSNumber)?.intValue ?? 0), slot: slot)
-            return
-        }
         if let p = info["pane"] as? [String: Any], let wid = p["wid"] as? Int, let number = p["windowNumber"] as? Int, let id = p["pane"] as? Int {
             return toPane(wid: wid, windowNumber: number, pane: id, ws: p["ws"] as? String ?? "", session: p["session"] as? String ?? "")
+        }
+        let qid = (info["questionID"] as? String).flatMap { UUID(uuidString: $0) }
+        if let round = info["round"] as? [String: Any] {
+            let slot = round["slot"] as? String ?? ""
+            let settled = greenlight.roundBannerSettled(slot: slot, settled: (round["settled"] as? NSNumber)?.intValue ?? 0)
+            let picked = selectRoundTarget(openWindows: openWindowScopes(), keyTarget: keyBannerTarget()) { w in
+                switch w.target {
+                case .mainCenter: return greenlight.roundDecisionCount(pingsFrom: nil, scope: w.scope)
+                case .l1(let id): return l1s[id]?.c.roundDecisionCount(pingsFrom: greenlight, scope: w.scope) ?? 0
+                case .terminal: return 0
+                }
+            }
+            let roundTarget: L1? = {
+                if case let .l1(id) = picked { return l1s[id] }
+                return nil
+            }()
+            openRound(settled: settled, slot: slot, in: roundTarget)
+            return
+        }
+        let target = bannerTarget(for: info, qid: qid)
+        if case let .l1(id) = target, let l = l1s[id] {
+            if info["session"] as? Int == id && info["openQueue"] as? Bool != true && qid == nil {
+                if l.down { l1Up(l) } else { presentWindow(l.w) }
+                if l.chatHidden { setChat(l, hidden: false) }
+                return
+            }
+            openDecisionQueue(in: l, selectKey: qid.map { "q:\($0.uuidString)" })
+            return
         }
         if info["openQueue"] as? Bool == true {
             openDecisionQueue()
             return
         }
-        greenlight.inboxOpen = !greenlight.waiting.isEmpty
+        if let qid, greenlight.waiting.contains(where: { $0.id == qid }) {
+            greenlight.inboxShowAll = !greenlight.scopedWaiting.contains(where: { $0.id == qid })
+            greenlight.inboxPick = qid
+            greenlight.inboxOpen = true
+        } else {
+            greenlight.inboxOpen = !greenlight.scopedWaiting.isEmpty
+        }
         show()
     }
 }
