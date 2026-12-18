@@ -1132,6 +1132,16 @@ class TermBridge:
             self._handle_close(msg)
         elif op == "warm":
             self.pool.warm(self._pane_dir(msg))
+        elif op == "turn":
+            req_id = sanitize_text(msg.get("id"))
+            session = valid_session(msg.get("session"))
+            if req_id:
+                if not session:
+                    self.send({"e": "turn", "id": req_id, "result": {"error": "invalid_session"}})
+                elif getattr(self, "_bg_thread", None) is not None:
+                    self._bg_jobs.put(("turn", (req_id, session)))
+                else:
+                    self.send({"e": "turn", "id": req_id, "result": self._run_turn(session)})
         elif op == "kill":
             self._handle_kill(msg)
         elif op == "config":
@@ -1215,6 +1225,20 @@ class TermBridge:
         if eof:
             self._drop_pane(pane.pane_id, emit_exit=True)
 
+    @staticmethod
+    def _run_turn(session: str) -> dict[str, Any]:
+        try:
+            import dash  # noqa: PLC0415
+            return {"session": session, **dash.turn(session)}
+        except Exception as exc:  # noqa: BLE001
+            return {"session": session, "error": str(exc)[:200]}
+
+    def _wake_bg(self) -> None:
+        with self._bg_wake_lock:
+            if self._bg_wake_w is not None:
+                with contextlib.suppress(OSError):
+                    os.write(self._bg_wake_w, b"1")
+
     def _bg_worker(self) -> None:
         while True:
             job = self._bg_jobs.get()
@@ -1224,10 +1248,11 @@ class TermBridge:
             try:
                 if kind == "metrics":
                     self._bg_results.put({"e": "metrics", "metrics": host_metrics.collect()})
-                    with self._bg_wake_lock:
-                        if self._bg_wake_w is not None:
-                            with contextlib.suppress(OSError):
-                                os.write(self._bg_wake_w, b"1")
+                    self._wake_bg()
+                elif kind == "turn":
+                    req_id, session = arg
+                    self._bg_results.put({"e": "turn", "id": req_id, "result": self._run_turn(session)})
+                    self._wake_bg()
                 elif kind == "sweep":
                     tmux_bin, sock, env_copy = arg
                     _sweep_stale_sessions(tmux_bin, sock, env_copy)

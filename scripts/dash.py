@@ -853,10 +853,15 @@ def _display_stages(r, cache):
 
 
 def _listed_worktrees(call, frame):
+    global _LAST_PANE_STATES
     flags = ["--display"] if frame is not None else []
     listing = call("worktree", "ps", "--limit", "10000", *flags)
-    if frame is not None and isinstance(listing.get("panes"), list):
-        frame.listed_panes = listing["panes"]
+    if frame is not None:
+        if isinstance(listing.get("panes"), list):
+            frame.listed_panes = listing["panes"]
+        if isinstance(listing.get("pane_states"), dict):
+            frame.pane_states = listing["pane_states"]
+            _LAST_PANE_STATES = (time.monotonic(), listing["pane_states"])
     return listing["worktrees"]
 
 
@@ -883,6 +888,7 @@ class DisplayFrame:
         self.previous: dict[str, dict] = {}
         self.bases: dict | None = None
         self.listed_panes: list[dict] | None = None
+        self.pane_states: dict[str, dict[str, str]] | None = None
 
     @cached_property
     def thumbnails(self):
@@ -1264,13 +1270,61 @@ def _ade_worktrees(name, failed=None, *, frame=None):
         return []
 
 
-def _git_upstream_sha(ws_path: str) -> str | None:
-    """Resolve `@{u}` commit SHA live so `git push`/`fetch` updates are never stale."""
+_UPSTREAM_SHA_CACHE: dict[str, tuple[str, tuple, str]] = {}
+
+
+def _git_refs_stamp(ws_path: str, symref: str = "") -> tuple:
+    """Cheap stat fingerprint of HEAD + config + packed-refs + the loose upstream ref file."""
+    gp = Path(ws_path) / ".git"
     try:
-        h = subprocess.run(["git", "-C", ws_path, "rev-parse", "@{u}"], capture_output=True, text=True, timeout=10)
-        return h.stdout.strip() if h.returncode == 0 else None
+        if gp.is_file():
+            line = gp.read_text(errors="replace").strip()
+            if line.startswith("gitdir:"):
+                gd = Path(line.split(":", 1)[1].strip())
+                gp = gd if gd.is_absolute() else (Path(ws_path) / gd)
+        common = gp
+        commondir = gp / "commondir"
+        if commondir.is_file():
+            cd = Path(commondir.read_text(errors="replace").strip())
+            common = cd if cd.is_absolute() else (gp / cd)
+        targets = [gp / "HEAD", common / "config", common / "packed-refs"]
+        if symref:
+            targets.append(common / symref)
+        parts: list = []
+        for p in targets:
+            try:
+                st = p.stat()
+                parts.append((st.st_mtime_ns, st.st_size))
+            except OSError:
+                parts.append(None)
+        return tuple(parts)
+    except OSError:
+        return ()
+
+
+def _git_upstream_sha(ws_path: str) -> str | None:
+    """Resolve `@{u}` commit SHA live (stat-cached on HEAD, config, packed-refs, and the loose upstream ref)."""
+    if (hit := _UPSTREAM_SHA_CACHE.get(ws_path)) is not None:
+        symref, prev_stamp, prev_sha = hit
+        if prev_stamp and _git_refs_stamp(ws_path, symref) == prev_stamp:
+            return prev_sha
+    try:
+        h = subprocess.run(["git", "-C", ws_path, "rev-parse", "@{u}", "--symbolic-full-name", "@{u}"],
+                           capture_output=True, text=True, timeout=10)
+        lines = h.stdout.strip().splitlines() if h.returncode == 0 else []
+        sha = lines[0].strip() if lines else None
+        symref = lines[1].strip() if len(lines) > 1 and lines[1].strip().startswith("refs/") else ""
     except (OSError, subprocess.TimeoutExpired):
         return None
+    if sha and symref:
+        stamp = _git_refs_stamp(ws_path, symref)
+        if stamp:
+            if len(_UPSTREAM_SHA_CACHE) >= 256:
+                _UPSTREAM_SHA_CACHE.clear()
+            _UPSTREAM_SHA_CACHE[ws_path] = (symref, stamp, sha)
+    else:
+        _UPSTREAM_SHA_CACHE.pop(ws_path, None)
+    return sha
 
 
 def trees(failed=None, listings=None, *, frame=None):
@@ -1450,8 +1504,13 @@ def add_resume_login(pucks):
 
 
 
+_LAST_PANE_STATES: tuple[float, dict[str, dict[str, str]]] | None = None
+
+
 def basement_panes(listing=None):
     """Live Basement tmux agent pane states ({session: {state, title}}), regardless of GREENLIGHT_ADE."""
+    if listing is None and _LAST_PANE_STATES is not None and (time.monotonic() - _LAST_PANE_STATES[0]) < 2.0:
+        return dict(_LAST_PANE_STATES[1])
     try:
         return importlib.import_module("ade_basement").pane_states(listing)
     except Exception:
@@ -2849,15 +2908,45 @@ MENU_RE = re.compile(r"^\s*(?:[❯›●▸>]\s*)?(\d)\.\s+(\S.*)$")
 MENU_KEY_RE = re.compile(r"\d")  # what an option click sends: its digit, nothing else
 
 
+def _waiting_term_fast_native(name, wid):
+    """Single-workspace native lookup via last.json + ade_basement.scan_worktrees (avoids two full-fleet scans)."""
+    if not ade.is_native():
+        return None
+    try:
+        rows = (_load_last_json(copy_data=False) or {}).get("rows")
+    except (OSError, ValueError):
+        return None
+    if not isinstance(rows, list):
+        return None
+    row = next((r for r in rows if isinstance(r, dict) and (r.get("id") == wid if wid else r.get("name") == name)), None)
+    path = row.get("path") if isinstance(row, dict) else None
+    if not isinstance(path, str) or not path or not os.path.isdir(path):
+        return None
+    try:
+        bm = importlib.import_module("ade_basement")
+        wts, terms = bm.scan_worktrees(path)
+    except Exception:
+        return None
+    w = next((x for x in wts if x.get("worktreeId") == path or x.get("path") == path), None)
+    if not w:
+        return None
+    return w, greenlight.primary_agent(w.get("agents")), terms
+
+
 def waiting_term(name, done_ok=False, *, wid=None):
     """(worktree, agent, terminal handle, terminal read) for the workspace's waiting agent, or an error string.
     done_ok: an agent that ended its turn at its prompt ("done") counts too: a chat's reply ends that way.
     wid: resolve by unique worktreeId instead of bare displayName (required when callers must not collide across repos)."""
-    live = live_agents()
-    if wid:
-        w, ag = live.get(wid) or (None, None)
+    fast = _waiting_term_fast_native(name, wid)
+    if fast is not None:
+        w, ag, all_terms = fast
     else:
-        w, ag = next(((w, ag) for w, ag in live.values() if w["displayName"] == name), (None, None))
+        live = live_agents()
+        if wid:
+            w, ag = live.get(wid) or (None, None)
+        else:
+            w, ag = next(((w, ag) for w, ag in live.values() if w["displayName"] == name), (None, None))
+        all_terms = None
     if not w:
         return f"no workspace {name}"
     state = (ag or {}).get("state")
@@ -2867,7 +2956,8 @@ def waiting_term(name, done_ok=False, *, wid=None):
     if state != "waiting" and not (done_ok and state == "done"):
         return "its agent isn't waiting on you any more"
     pane = (ag or {}).get("paneKey")
-    terms = [t for t in greenlight.orca("terminal", "list", "--limit", "10000")["terminals"]
+    term_list = all_terms if all_terms is not None else greenlight.orca("terminal", "list", "--limit", "10000")["terminals"]
+    terms = [t for t in term_list
              if t.get("worktreeId") == w["worktreeId"]
              and (f'{t.get("tabId")}:{t.get("leafId")}' == pane if pane else t.get("agentIdentity"))]
     if not terms:
@@ -4705,7 +4795,8 @@ def trees_payload(listings=None, listed_at=None, *, frame=None, board=None, drai
     tmux_ok = add_resume(ts, [(w["path"], {"state": w["agent"]}) for w in ts], **shared)
     if board is not None and frame is not None:
         ug, hm = board["usage"], board.get("hostMetrics")
-        bp, rh, pe = basement_panes(frame.tmux[0]), repo_hosts(ts), (pane_events() if drain_pane_events else [])
+        bp = frame.pane_states if frame.pane_states is not None else basement_panes(frame.tmux[0])
+        rh, pe = repo_hosts(ts), (pane_events() if drain_pane_events else [])
         sf = {k: board[k] for k in ("ts", "scanned", "scan_error") if k in board}
     else:
         from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415

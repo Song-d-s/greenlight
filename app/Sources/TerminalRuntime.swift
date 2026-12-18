@@ -471,6 +471,17 @@ final class TermBridgePool {
     private var lastWarm = [String: [String: String]]()
     private var stopping = false
     var onMetrics: ((String, [String: Any]) -> Void)?
+    private var turnSeq: UInt64 = 0
+    private var turnCallbacks = [String: (bridgeId: ObjectIdentifier, done: ([String: Any]) -> Void)]()
+
+    private func failPendingTurns(for b: Bridge) {
+        let bid = ObjectIdentifier(b)
+        let matching = turnCallbacks.filter { $0.value.bridgeId == bid }
+        for (reqId, entry) in matching {
+            turnCallbacks.removeValue(forKey: reqId)
+            entry.done(["error": "bridge_closed"])
+        }
+    }
 
     static func hostKey(_ h: String) -> String { isLocalHost(h) ? "local" : h }
 
@@ -544,6 +555,7 @@ final class TermBridgePool {
             case out(id: String, d: String, mark: Bool)
             case exit(id: String, code: Int32)
             case metrics([String: Any])
+            case turn(id: String, result: [String: Any])
         }
         final class LineBuf { var data = Data() }
         final class BridgeBox { weak var b: Bridge? }
@@ -571,6 +583,10 @@ final class TermBridgePool {
                     if let id = obj["id"] as? String { parsed.append(.exit(id: id, code: Int32(obj["code"] as? Int ?? 0))) }
                 case "metrics":
                     if let m = obj["metrics"] as? [String: Any] { parsed.append(.metrics(m)) }
+                case "turn":
+                    if let id = obj["id"] as? String, let r = obj["result"] as? [String: Any] {
+                        parsed.append(.turn(id: id, result: r))
+                    }
                 default: break
                 }
             }
@@ -609,6 +625,8 @@ final class TermBridgePool {
                             }
                         case let .metrics(m):
                             self.onMetrics?(b.host, m)
+                        case let .turn(id, result):
+                            if let entry = self.turnCallbacks.removeValue(forKey: id) { entry.done(result) }
                         }
                     }
                 }
@@ -711,9 +729,21 @@ final class TermBridgePool {
         }
     }
 
+    func requestTurn(session: String, on targetHost: String, done: @escaping ([String: Any]) -> Void) -> Bool {
+        guard !stopping else { return false }
+        let key = Self.hostKey(targetHost)
+        guard let b = bridges[key], b.ready else { return false }
+        turnSeq &+= 1
+        let reqId = "t-\(turnSeq)"
+        turnCallbacks[reqId] = (bridgeId: ObjectIdentifier(b), done: done)
+        b.send(["op": "turn", "id": reqId, "session": session])
+        return true
+    }
+
     func fail(host targetHost: String, exceptPane: String? = nil) {
         let key = Self.hostKey(targetHost)
         guard let b = bridges.removeValue(forKey: key) else { return }
+        failPendingTurns(for: b)
         let active = b.panes
         Self.lifecycle("fail", key: key, bridge: b, ["panes": active.count])
         b.panes.removeAll()
@@ -734,6 +764,7 @@ final class TermBridgePool {
             bridges[key] = nil
             Self.lifecycle("retire", key: key, bridge: b, ["panes": b.panes.count])
             if b.panes.isEmpty {
+                failPendingTurns(for: b)
                 b.shutdown()
             } else {
                 draining.append(b)
@@ -746,8 +777,9 @@ final class TermBridgePool {
 
     func stopAll() {
         stopping = true
-        for b in bridges.values { b.shutdown() }
-        for b in draining { b.shutdown() }
+        for b in bridges.values { failPendingTurns(for: b); b.shutdown() }
+        for b in draining { failPendingTurns(for: b); b.shutdown() }
+        turnCallbacks.removeAll()
         bridges.removeAll()
         draining.removeAll()
         paneBridge.removeAll()
@@ -769,6 +801,7 @@ final class TermBridgePool {
             return
         }
         b.shutdown()
+        failPendingTurns(for: b)
         let active = b.panes
         Self.lifecycle("died", key: b.host, bridge: b,
                        ["rc": Int(b.proc.terminationStatus), "was_ready": b.wasReady, "draining": !wasActive, "panes": active.count])
