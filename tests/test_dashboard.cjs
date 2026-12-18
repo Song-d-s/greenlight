@@ -1371,15 +1371,25 @@ test("connecting: after 15s with no update it says so, and Retry says hello to t
   assert.equal(await page.evaluate(() => CONN.refocus), false, "the refocus flag outlived its retry");
 });
 
-test("the bar offers Overview, List, Full send and Chief's list; a stored view that's gone (the old CI view) opens on Overview", async page => {
-  assert.deepEqual(await page.$$eval("#bar .seg button", es => es.map(e => e.textContent)), ["Overview", "List", "Full send", "Chief's list"], "none in full send or tasks: no count");
-  for (const [view, on] of [["ci", "Overview"], ["list", "List"], ["fullsend", "Full send"], ["tasks", "Chief's list"]]) {
+test("the bar offers Overview, List and Full send; a stored view that's gone (the old CI or tasks view) opens on Overview", async page => {
+  assert.deepEqual(await page.$$eval("#bar .seg button", es => es.map(e => e.textContent)), ["Overview", "List", "Full send"], "none in full send: no count");
+  for (const [view, on] of [["ci", "Overview"], ["tasks", "Overview"], ["list", "List"], ["fullsend", "Full send"]]) {
     const p = await boot(page.context().browser(), {view});
     try {
       assert.deepEqual(await p.$$eval("#bar .seg button[aria-pressed=true]", es => es.map(e => e.textContent)), [on], view);
       assert.deepEqual(p._errs, [], view);
     } finally { await p.close() }
   }
+  // Legacy tasks payloads, stale mc.glance("tasks") calls, and saved relaunch view="tasks" stay harmless no-ops.
+  await page.evaluate(s => {
+    mc.update({...s, tasks: [{id: "t-legacy01", text: "Legacy task", status: "open", stalled: true}]});
+    mc.glance("tasks");
+    mc.restoreState({view: "tasks"});
+  }, SNAP);
+  assert.deepEqual(await page.$$eval("#bar .seg button[aria-pressed=true]", es => es.map(e => e.textContent)), ["Overview"]);
+  assert.equal(await page.locator("#bar .seg button[data-view=tasks]").count(), 0);
+  assert.equal(await page.locator("#chief-list").count(), 0);
+  assert.deepEqual(page._errs, []);
 });
 /* ---------- Full send ---------- */
 const fsSnap = (over = {}) => {  // plan-a needs you, plan-b works, plan-c is Chief's
@@ -1441,7 +1451,7 @@ const fsDrag = async (page, from) => {  // a pointer drag from an element onto t
 };
 test("full send: the bar reads Overview, List, Full send with its count; picking it sticks, and so does the palette's", async page => {
   await page.evaluate(s => mc.update(s), fsSnap());
-  assert.deepEqual(await page.$$eval("#bar .seg button .sl", es => es.map(e => e.textContent)), ["Overview", "List", "Full send", "Chief's list"]);
+  assert.deepEqual(await page.$$eval("#bar .seg button .sl", es => es.map(e => e.textContent)), ["Overview", "List", "Full send"]);
   assert.equal(await page.textContent("#bar .seg button[data-view=fullsend] .fsn"), "1");
   assert.equal(await page.locator("#bar .seg button[data-view=fullsend] svg[data-icon=bolt]").count(), 1, "the segment has no bolt");
   await page.click("#bar .seg button[data-view=fullsend]");
@@ -7635,299 +7645,6 @@ test("relaunch state: saveState + mc.restoreState restore view, list scroll, sel
   }
 });
 
-/* ---------- Chief's list (#646): empty, open, waiting, stalled, done, actions, hexes, glance & narrow layout ---------- */
-function tasksSnap(taskList){
-  const s = structuredClone(SNAP);
-  s.ts = Math.floor(Date.now() / 1000);
-  s.scanned = s.ts;
-  s.tasks = taskList;
-  return s;
-}
-
-test("chief's list: empty state renders cleanly with no count badge and works with zero workspaces", async page => {
-  await page.evaluate(s => mc.update(s), {...tasksSnap([]), pucks: []});
-  assert.equal(await page.locator("#bar .seg button[data-view=tasks] .fsn").count(), 0);
-  assert.equal(await page.locator("#bar .seg button[data-view=tasks]").isDisabled(), false);
-  assert.equal(await page.locator("#bar .seg button[data-view=overview]").isDisabled(), true);
-  assert.equal(await page.locator("#bar .seg button[data-view=list]").isDisabled(), true);
-  await page.click("#bar .seg button[data-view=tasks]");
-  assert.equal(await page.getAttribute("#bar .seg button[data-view=tasks]", "aria-pressed"), "true");
-  assert.match(await page.textContent("#chief-list .clempty h3"), /Chief's list is clear/);
-  assert.equal(await page.locator("#chief-list .clrow").count(), 0);
-  // Zero-workspace board never traps the user in Chief's list or List: Overview becomes clickable to return.
-  assert.equal(await page.locator("#bar .seg button[data-view=overview]").isDisabled(), false);
-  await page.click("#bar .seg button[data-view=overview]");
-  assert.equal(await page.getAttribute("#bar .seg button[data-view=overview]", "aria-pressed"), "true");
-  await page.evaluate(() => { ui.view = "list"; render() });
-  assert.equal(await page.locator("#bar .seg button[data-view=overview]").isDisabled(), false);
-  await page.click("#bar .seg button[data-view=overview]");
-  assert.equal(await page.getAttribute("#bar .seg button[data-view=overview]", "aria-pressed"), "true");
-});
-
-test("chief's list: renders stalled, open, waiting and done states with hexes, next check, last note and search", async page => {
-  const now = Math.floor(Date.now() / 1000);
-  const sample = [
-    {id: "t-aaaa1111", ts: now - 100000, status: "open", stalled: true, text: "Unstick flaky CI job",
-      done_when: "ci_green", due: "2026-12-16T10:00:00Z", due_ts: now - 7200, next_check: now + 300,
-      links: {workspaces: ["plan-a", "gone-ws"], mr: "#42", issue: null, chat: "main"},
-      last_note: "CI failed on timeout twice", last_note_ts: now - 3600, evidence: null, closed_at: null},
-    {id: "t-bbbb2222", ts: now - 1800, status: "open", stalled: false, text: "Ship release notes",
-      done_when: "mr_merged", due: "2026-12-17T18:00:00Z", due_ts: now + 7200, next_check: now + 1800,
-      links: {workspaces: ["plan-b"], mr: "#99", issue: null, chat: "main"},
-      last_note: "waiting on final review", last_note_ts: now - 600, evidence: null, closed_at: null},
-    {id: "t-cccc3333", ts: now - 3600, status: "waiting", stalled: false, text: "Wait on partner API key",
-      done_when: "manual", due: null, due_ts: null, next_check: now + 3600,
-      links: {workspaces: [], mr: null, issue: "#12", chat: "main"},
-      last_note: "pinged ops team", last_note_ts: now - 900, evidence: null, closed_at: null},
-    {id: "t-dddd4444", ts: now - 7200, status: "done", stalled: false, text: "Fixture fix merged",
-      done_when: "mr_merged", due: null, due_ts: null, next_check: null,
-      links: {workspaces: ["plan-b"], mr: "#77", issue: null, chat: "main"},
-      last_note: "closed: PR #77 merged at 14:02", last_note_ts: now - 300, evidence: "PR #77 merged at 14:02", closed_at: now - 300},
-  ];
-  await page.evaluate(s => mc.update(s), tasksSnap(sample));
-  // Top bar badge shows stalled count with amber attention class.
-  assert.equal(await page.textContent("#bar .seg button[data-view=tasks] .fsn"), "1");
-  assert.equal(await page.locator("#bar .seg button[data-view=tasks] .fsn.asks").count(), 1);
-  await page.click("#bar .seg button[data-view=tasks]");
-
-  // Sections appear in order: stalled, open, waiting, done.
-  assert.deepEqual(await page.$$eval("#chief-list .clsec", es => es.map(e => e.dataset.sec)), ["stalled", "open", "waiting", "done"]);
-  assert.equal(await page.locator(".clrow[data-task=t-aaaa1111]").getAttribute("data-state"), "stalled");
-  assert.equal(await page.locator(".clrow[data-task=t-aaaa1111] .clgl svg").getAttribute("data-icon"), "needs-fill");
-  assert.match(await page.textContent(".clrow[data-task=t-aaaa1111] .clmeta"), /Overdue/);
-  assert.match(await page.textContent(".clrow[data-task=t-aaaa1111] .clmeta"), /Next check in/);
-  assert.match(await page.textContent(".clrow[data-task=t-aaaa1111] .clnote"), /CI failed on timeout twice/);
-  // Linked workspaces render as mini hex SVGs: live workspace is a button, absent workspace is a static chip.
-  assert.equal(await page.locator(".clrow[data-task=t-aaaa1111] button.clhex[data-ws=plan-a] svg polygon").count(), 1);
-  assert.equal(await page.locator(".clrow[data-task=t-aaaa1111] span.clhex.gone[data-ws=gone-ws] svg polygon").count(), 1);
-  // Done row shows evidence and collapses/expands via keyboard Enter while keeping focus on the toggle button.
-  assert.match(await page.textContent(".clrow[data-task=t-dddd4444] .clnote"), /PR #77 merged at 14:02/);
-  await page.focus("#cl-done-toggle");
-  await page.keyboard.press("Enter");
-  assert.equal(await page.locator(".clsec[data-sec=done] .clrows").isVisible(), false);
-  assert.equal(await page.evaluate(() => document.activeElement?.id), "cl-done-toggle", "fold toggle keeps keyboard focus");
-  await page.keyboard.press("Enter");
-  assert.equal(await page.locator(".clsec[data-sec=done] .clrows").isVisible(), true);
-
-  // Search filters Chief's list without showing a dead "Show parked" button, and Clear search recovers.
-  const withParked = tasksSnap(sample);
-  withParked.pucks.push({...puck("parked-partner", "Parked partner", "working"), hidden: true});
-  await page.evaluate(s => mc.update(s), withParked);
-  await page.fill("#q", "partner");
-  assert.equal(await page.locator("#chief-list .clrow").count(), 1);
-  assert.equal(await page.locator(".clrow[data-task=t-cccc3333]").count(), 1);
-  assert.equal(await page.locator("#chief-list .qnote button").count(), 0, "no parked/board workspace buttons on Chief's list");
-  await page.fill("#q", "nonexistent-needle");
-  assert.match(await page.textContent("#chief-list .clempty h3"), /No matching tasks/);
-  await page.click("#chief-list .clempty button");
-  assert.equal(await page.locator("#chief-list .clrow").count(), 4);
-
-  // Blocked task with stalled: false still renders in the Stalled section.
-  await page.evaluate(s => mc.update(s), tasksSnap([{id: "t-eeee5555", ts: now - 60, status: "blocked", stalled: false,
-    text: "Blocked task", done_when: "manual", links: {workspaces: []}, last_note: "created", last_note_ts: now - 60}]));
-  assert.equal(await page.locator(".clsec[data-sec=stalled] .clrow[data-task=t-eeee5555]").count(), 1);
-  assert.equal(await page.locator(".clrow[data-task=t-eeee5555] .clnote").count(), 0, "bare 'created' note stays hidden");
-
-  // Restore populated sample, then clicking a linked workspace hex opens that workspace page.
-  await page.evaluate(s => mc.update(s), tasksSnap(sample));
-  await page.click(".clrow[data-task=t-bbbb2222] button.clhex[data-ws=plan-b]");
-  assert.equal(await page.evaluate(() => ui.page?.name), "plan-b");
-  // mc.glance("tasks") jumps straight back to Chief's list.
-  await page.evaluate(() => mc.glance("tasks"));
-  assert.equal(await page.evaluate(() => ui.page === null && ui.view === "tasks"), true);
-});
-
-test("chief's list: nudge, close, drop, chat actions and narrow 480px layout with long title", async page => {
-  const now = Math.floor(Date.now() / 1000);
-  const longTitle = "Very long task title that spans over one hundred characters to verify buttons never clip at four hundred eighty pixels wide";
-  const sample = [
-    {id: "t-1111aaaa", ts: now - 1200, status: "open", stalled: false, text: longTitle,
-      done_when: "mr_merged", due: null, due_ts: null, next_check: now + 900,
-      links: {workspaces: ["plan-a"], mr: "#50", issue: null, chat: "main"},
-      last_note: "watching CI", last_note_ts: now - 120, evidence: null, closed_at: null},
-    {id: "t-2222bbbb", ts: now - 900, status: "waiting", stalled: false, text: "Drop candidate",
-      done_when: "manual", due: null, due_ts: null, next_check: now + 900,
-      links: {workspaces: [], mr: null, issue: null, chat: "main"},
-      last_note: "created", last_note_ts: now - 900, evidence: null, closed_at: null},
-  ];
-  await page.evaluate(s => mc.update(s), tasksSnap(sample));
-  await page.click("#bar .seg button[data-view=tasks]");
-
-  // Narrow viewport: no button clips outside the 480px viewport.
-  await page.setViewportSize({width: 480, height: 800});
-  const boxes = await page.locator(".clrow[data-task=t-1111aaaa] .clact button").evaluateAll(bs => bs.map(b => {
-    const r = b.getBoundingClientRect();
-    return {act: b.dataset.act, left: r.left, right: r.right, width: r.width};
-  }));
-  assert.equal(boxes.length, 4);
-  for (const bx of boxes) assert.ok(bx.left >= 0 && bx.right <= 480 && bx.width > 0, `clipped at 480px: ${JSON.stringify(bx)}`);
-
-  // Check now (nudge) via keyboard keeps focus inside Chief's list while busy, then updates row.
-  await page.focus(".clrow[data-task=t-1111aaaa] button[data-act=nudge]");
-  await page.keyboard.press("Enter");
-  assert.deepEqual(await posts(page, "chiefTask"), [{cmd: "chiefTask", op: "nudge", id: "t-1111aaaa"}]);
-  assert.equal(await page.locator(".clrow[data-task=t-1111aaaa] button[data-act=nudge]").isDisabled(), true);
-  assert.equal(await page.evaluate(() => !!document.activeElement?.closest("#chief-list")), true, "focus stays inside Chief's list when action button disables");
-  await page.evaluate(ts => mc.chiefTask({ok: true, op: "nudge", id: "t-1111aaaa", summary: "Checked: still open",
-    task: {id: "t-1111aaaa", ts: ts - 1200, status: "open", stalled: false, text: "Checked title",
-      done_when: "mr_merged", next_check: ts + 3600, links: {workspaces: ["plan-a"], mr: "#50"},
-      last_note: "checked now", last_note_ts: ts}}), now);
-  assert.match(await page.textContent(".clrow[data-task=t-1111aaaa] .clnote"), /checked now/);
-
-  // Chat action opens Chief chat about the task.
-  await page.click(".clrow[data-task=t-1111aaaa] button[data-act=chat]");
-  const asks = await posts(page, "askChief");
-  assert.equal(asks.length, 1);
-  assert.match(asks[0].text, /t-1111aaaa/);
-
-  // Close moves task into Recently done.
-  await page.click(".clrow[data-task=t-1111aaaa] button[data-act=close]");
-  assert.deepEqual((await posts(page, "chiefTask")).at(-1), {cmd: "chiefTask", op: "close", id: "t-1111aaaa"});
-  await page.evaluate(ts => mc.chiefTask({ok: true, op: "close", id: "t-1111aaaa",
-    task: {id: "t-1111aaaa", ts: ts - 1200, status: "done", stalled: false, text: "Checked title",
-      done_when: "mr_merged", next_check: null, links: {workspaces: ["plan-a"], mr: "#50"},
-      last_note: "closed: closed from Center", last_note_ts: ts, closed_at: ts}}), now);
-  assert.equal(await page.locator(".clsec[data-sec=done] .clrow[data-task=t-1111aaaa]").count(), 1);
-
-  // Drop removes the task from the list; an error re-enables buttons first.
-  await page.click(".clrow[data-task=t-2222bbbb] button[data-act=drop]");
-  await page.evaluate(() => mc.chiefTask({ok: false, op: "drop", id: "t-2222bbbb", error: "host unreachable"}));
-  assert.equal(await page.locator(".clrow[data-task=t-2222bbbb] button[data-act=drop]").isDisabled(), false);
-  await page.click(".clrow[data-task=t-2222bbbb] button[data-act=drop]");
-  await page.evaluate(() => mc.chiefTask({ok: true, op: "drop", id: "t-2222bbbb"}));
-  assert.equal(await page.locator(".clrow[data-task=t-2222bbbb]").count(), 0);
-
-  // Cross-window broadcast (wasBusy === false) updates Chief's list silently without popping a duplicate toast.
-  if (await page.locator(".toast .btn.x").count()) await page.click(".toast .btn.x");
-  assert.equal(await page.locator(".toast").count(), 0, "toast dismissed before broadcast check");
-  await page.evaluate(ts => mc.chiefTask({ok: true, op: "nudge", id: "t-1111aaaa", summary: "Broadcast update",
-    task: {id: "t-1111aaaa", ts: ts - 1200, status: "done", stalled: false, text: "Peer updated title",
-      done_when: "mr_merged", next_check: null, links: {workspaces: ["plan-a"], mr: "#50"},
-      last_note: "closed: peer", last_note_ts: ts, closed_at: ts}}), now);
-  assert.match(await page.textContent(".clrow[data-task=t-1111aaaa] .cltitle"), /Peer updated title/);
-  assert.equal(await page.locator(".toast").count(), 0, "peer broadcast does not pop a toast");
-});
-
-test("chief's list: mc.paths scopes rows, badge counts, empty state, search, dual-host and workspace hex chips (#737)", async page => {
-  const now = Math.floor(Date.now() / 1000);
-  const s = tasksSnap([]);
-  s.pucks = [
-    {...puck("ws-alpha", "Alpha work", "working"), path: "/wt/alpha/ws-alpha", branch: "ws-beta", repo: "alpha", project: "acme/alpha", _runHost: "devbox"},
-    {...puck("ws-beta", "Beta work", "working"), path: "/wt/beta/ws-beta", repo: "beta", project: "acme/beta", _runHost: "devbox"},
-    {...puck("beta", "Beta checkout", "working"), path: "/wt/beta/beta", repo: "beta", project: "acme/beta", _runHost: "devbox"},
-    {...puck("twin-ws", "Twin on devbox", "working"), path: "/wt/alpha/twin-ws", repo: "alpha", project: "acme/alpha", _runHost: "devbox"},
-    {...puck("twin-ws", "Twin on local", "working"), path: "/wt/beta/twin-ws", repo: "beta", project: "acme/beta", _runHost: "local"},
-    {...puck("shared-idle", "Beta active twin", "working"), path: "/wt/beta/shared-idle", repo: "beta", project: "acme/beta", _runHost: "devbox"},
-    {...puck("live-dir-ws", "Dir live work", "working"), path: "/wt/dirproj/live-dir-ws", repo: "dirrepo", project: "acme/dirproj", _runHost: "devbox"},
-  ];
-  s.trees = [
-    {name: "shared-idle", path: "/wt/alpha/shared-idle", project: "alpha", branch: "feat/shared-idle", _runHost: "devbox"},
-  ];
-  s.tasks = [
-    {id: "t-a-ws", ts: now - 100000, status: "open", stalled: true, text: "Alpha stalled task",
-      done_when: "ci_green", links: {workspaces: ["ws-alpha"], mr: "#1", issue: null, chat: "main"},
-      projects: ["acme/alpha"], paths: ["/wt/alpha/ws-alpha"], _runHost: "devbox", last_note: "CI red", last_note_ts: now - 300},
-    {id: "t-a-gone", ts: now - 7200, status: "done", stalled: false, text: "Alpha cleaned-up task",
-      done_when: "workspace_removed", links: {workspaces: ["gone-alpha"], mr: null, issue: null, chat: "main"},
-      projects: ["acme/alpha"], paths: ["/wt/alpha/gone-alpha"], _runHost: "devbox", evidence: "removed", closed_at: now - 200},
-    {id: "t-a-unlinked", ts: now - 1800, status: "open", stalled: false, text: "Alpha unlinked reminder",
-      done_when: "manual", links: {workspaces: [], mr: null, issue: null, chat: "main_window"},
-      projects: ["acme/alpha"], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 1800},
-    {id: "t-a-slash", ts: now - 1500, status: "open", stalled: false, text: "Alpha slashed branch",
-      done_when: "manual", links: {workspaces: ["feat/beta"], mr: null, issue: null, chat: "main"},
-      projects: ["acme/alpha"], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 1500},
-    {id: "t-a-idle-tree", ts: now - 1400, status: "open", stalled: false, text: "Alpha idle tree task",
-      done_when: "manual", links: {workspaces: ["shared-idle"], mr: null, issue: null, chat: "main"},
-      projects: [], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 1400},
-    {id: "t-a-tree-branch", ts: now - 1350, status: "open", stalled: false, text: "Alpha tree branch task",
-      done_when: "manual", links: {workspaces: ["feat/shared-idle"], mr: null, issue: null, chat: "main"},
-      projects: [], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 1350},
-    {id: "t-b-ws", ts: now - 1200, status: "open", stalled: false, text: "Beta active task",
-      done_when: "mr_merged", links: {workspaces: ["ws-beta"], mr: "#2", issue: null, chat: "main"},
-      projects: ["acme/beta"], paths: ["/wt/beta/ws-beta"], _runHost: "devbox", last_note: "in review", last_note_ts: now - 100},
-    {id: "t-b-mr-url", ts: now - 900, status: "waiting", stalled: false, text: "Beta legacy URL MR task",
-      done_when: "mr_merged", links: {workspaces: [], mr: "https://gitlab.example.com/acme/beta/-/merge_requests/99", issue: null, chat: "main"},
-      _runHost: "devbox", last_note: "waiting", last_note_ts: now - 50},
-    {id: "t-other-org", ts: now - 800, status: "open", stalled: false, text: "Other org alpha namesake",
-      done_when: "mr_merged", links: {workspaces: [], mr: "otherorg/alpha#5", issue: null, chat: "main"},
-      _runHost: "devbox", last_note: "created", last_note_ts: now - 800},
-    {id: "t-twin-local", ts: now - 700, status: "open", stalled: false, text: "Local twin beta task",
-      done_when: "manual", links: {workspaces: ["twin-ws"], mr: null, issue: null, chat: "main"},
-      projects: [], paths: [], _runHost: "local", last_note: "created", last_note_ts: now - 700},
-    {id: "t-devbox-twin-cross", ts: now - 650, status: "open", stalled: false, text: "Devbox cross host twin",
-      done_when: "manual", links: {workspaces: ["twin-ws", "ws-beta"], mr: null, issue: null, chat: "main"},
-      projects: [], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 650},
-    {id: "t-dir-only", ts: now - 620, status: "open", stalled: false, text: "Dir-only cleaned task",
-      done_when: "manual", links: {workspaces: ["old-dir-ws"], mr: null, issue: null, chat: "main"},
-      projects: [], paths: ["/wt/dirproj/old-dir-ws"], _runHost: "devbox", last_note: "created", last_note_ts: now - 620},
-    {id: "t-dir-live", ts: now - 615, status: "open", stalled: false, text: "Dir-only live puck task",
-      done_when: "manual", links: {workspaces: ["live-dir-ws"], mr: null, issue: null, chat: "main"},
-      projects: [], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 615},
-    {id: "t-dir-mr", ts: now - 610, status: "open", stalled: false, text: "Dir-only project MR task",
-      done_when: "mr_merged", links: {workspaces: [], mr: "acme/dirproj#11", issue: null, chat: "main"},
-      projects: ["acme/dirproj"], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 610},
-    {id: "t-cross", ts: now - 600, status: "open", stalled: false, text: "Cross-project coordination",
-      done_when: "manual", links: {workspaces: ["ws-alpha", "ws-beta"], mr: null, issue: null, chat: "main"},
-      projects: [], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 600},
-    {id: "t-global", ts: now - 500, status: "waiting", stalled: false, text: "Global unscoped task",
-      done_when: "manual", links: {workspaces: [], mr: null, issue: null, chat: "main"},
-      projects: [], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 500},
-  ];
-  await page.evaluate(snap => mc.update(snap), s);
-  await page.click("#bar .seg button[data-view=tasks]");
-
-  // All projects: all 16 tasks visible; stalled count is 1 (with asks class).
-  assert.equal(await page.locator("#chief-list .clrow").count(), 16);
-  assert.equal(await page.textContent("#bar .seg button[data-view=tasks] .fsn"), "1");
-  assert.equal(await page.locator("#bar .seg button[data-view=tasks] .fsn.asks").count(), 1);
-
-  // Select alpha: alpha tasks + idle tree + tree branch + cross + devbox twin cross + global (9 total: 8 active, 1 stalled, 1 done).
-  // Note ws-alpha has branch "ws-beta", proving exact out-of-view name "ws-beta" is NOT shadowed by in-view branch match!
-  await page.evaluate(() => mc.paths(["/wt/alpha/ws-alpha", "/wt/alpha/twin-ws", "/wt/alpha/shared-idle"], ["alpha"]));
-  const alphaIds = await page.$$eval("#chief-list .clrow", es => es.map(e => e.dataset.task).sort());
-  assert.deepEqual(alphaIds, ["t-a-gone", "t-a-idle-tree", "t-a-slash", "t-a-tree-branch", "t-a-unlinked", "t-a-ws", "t-cross", "t-devbox-twin-cross", "t-global"]);
-  assert.equal(await page.textContent("#bar .seg button[data-view=tasks] .fsn"), "1");
-  assert.equal(await page.getAttribute("#bar .seg button[data-view=tasks]", "aria-label"), "Chief's list, 8 open, 1 stalled");
-  // Cross-project task's in-view hex chip is a clickable button, while out-of-scope ws-beta is a non-clickable span (never shadowed by ws-alpha's branch).
-  assert.equal(await page.locator(".clrow[data-task=t-cross] button.clhex[data-ws=ws-alpha]").count(), 1);
-  assert.equal(await page.locator(".clrow[data-task=t-cross] button.clhex[data-ws=ws-beta]").count(), 0);
-  assert.equal(await page.locator(".clrow[data-task=t-cross] span.clhex.gone[data-ws=ws-beta]").count(), 1);
-
-  // Select beta: slashed branch feat/beta in alpha must NOT leak into beta; devbox twin-ws chip must NOT bind to local's twin-ws.
-  await page.evaluate(() => mc.paths(["/wt/beta/ws-beta", "/wt/beta/beta", "/wt/beta/twin-ws", "/wt/beta/shared-idle"], ["beta"]));
-  const betaIds = await page.$$eval("#chief-list .clrow", es => es.map(e => e.dataset.task).sort());
-  assert.deepEqual(betaIds, ["t-a-idle-tree", "t-b-mr-url", "t-b-ws", "t-cross", "t-devbox-twin-cross", "t-global", "t-twin-local"]);
-  assert.equal(await page.textContent("#bar .seg button[data-view=tasks] .fsn"), "7");
-  assert.equal(await page.locator("#bar .seg button[data-view=tasks] .fsn.asks").count(), 0);
-  assert.equal(await page.getAttribute("#bar .seg button[data-view=tasks]", "aria-label"), "Chief's list, 7 open");
-  assert.equal(await page.locator(".clrow[data-task=t-devbox-twin-cross] button.clhex[data-ws=twin-ws]").count(), 0, "devbox task never binds chip to local twin-ws");
-  assert.equal(await page.locator(".clrow[data-task=t-devbox-twin-cross] span.clhex.gone[data-ws=twin-ws]").count(), 1);
-
-  // Dir-only project (dirs passed as 3rd argument to mc.paths) includes cleaned, live puck, project MR, and global tasks, with clickable live hex chip.
-  await page.evaluate(() => mc.paths([], [], ["/wt/dirproj"]));
-  const dirIds = await page.$$eval("#chief-list .clrow", es => es.map(e => e.dataset.task).sort());
-  assert.deepEqual(dirIds, ["t-dir-live", "t-dir-mr", "t-dir-only", "t-global"]);
-  assert.equal(await page.locator(".clrow[data-task=t-dir-live] button.clhex[data-ws=live-dir-ws]").count(), 1);
-
-  // Search inside beta never matches hidden alpha tasks.
-  await page.evaluate(() => mc.paths(["/wt/beta/ws-beta", "/wt/beta/twin-ws"], ["beta"]));
-  await page.fill("#q", "Alpha unlinked");
-  assert.match(await page.textContent("#chief-list .clempty h3"), /No matching tasks/);
-  await page.fill("#q", "");
-
-  // Narrow to an empty project with no global tasks -> project-filtered empty state with Show all projects button.
-  const noGlobal = structuredClone(s);
-  noGlobal.tasks = noGlobal.tasks.filter(t => t.id !== "t-global");
-  await page.evaluate(snap => mc.update(snap), noGlobal);
-  await page.evaluate(() => mc.paths([], ["gamma"]));
-  assert.equal(await page.locator("#chief-list .clrow").count(), 0);
-  assert.equal(await page.locator("#bar .seg button[data-view=tasks] .fsn").count(), 0);
-  assert.match(await page.textContent("#chief-list .clempty h3"), /No tasks in this project/);
-  await page.click("#chief-list .clempty button");
-  assert.deepEqual((await posts(page, "project")).at(-1), {cmd: "project", only: null});
-  assert.equal(await page.locator("#chief-list .clrow").count(), 15);
-});
-
 test("hover card disables stage action buttons and suppresses stuck UI when any live pane is active, and refreshes open card on snapshot update", async page => {
   const base = {
     ...puck("agy-live", "Fix agy flicker", "done"),
@@ -8461,17 +8178,16 @@ test("#650 Center top bar: All clear until, round pending, banner waiting with r
   assert.ok(clearGeom.w >= 11.9 && clearGeom.h >= 11.9, `clear svg.ic never squashes at 640px: ${JSON.stringify(clearGeom)}`);
   assert.notEqual(clearGeom.svgColor, clearGeom.lineColor, "clear icon uses faint fg distinct from muted label");
 
-  // 5. Responsive check at 900px, 641px, 600px, 583px, 561px (deskwrap visible, no overlap even with all 3 two-digit badges), and 560px/480px (deskwrap hidden cleanly)
+  // 5. Responsive check at 900px, 641px, 600px, 583px, 561px (deskwrap visible, no overlap even with worst-case two-digit badges), and 560px/480px (deskwrap hidden cleanly)
   const badged = structuredClone(s);
   badged.pucks = Array.from({length: 12}, (_, i) => ({...puck(`need-${i}`, `Need ${i}`, "waiting"), full_send: true}));
-  badged.tasks = Array.from({length: 12}, (_, i) => ({id: `t-${i}`, title: `Task ${i}`, status: "open", stalled: true}));
   await page.evaluate(snap => mc.update(snap), badged);
   const badges = await page.evaluate(() => ({
     title: (document.querySelector(".bar .title i.count")?.textContent || "").trim(),
     fs: (document.querySelector(".bar .seg button[data-view=fullsend] .fsn")?.textContent || "").trim(),
-    tasks: (document.querySelector(".bar .seg button[data-view=tasks] .fsn")?.textContent || "").trim(),
+    tasksTab: !!document.querySelector(".bar .seg button[data-view=tasks]"),
   }));
-  assert.deepEqual(badges, {title: "12", fs: "12", tasks: "12"}, `all 3 worst-case badges must render: ${JSON.stringify(badges)}`);
+  assert.deepEqual(badges, {title: "12", fs: "12", tasksTab: false}, `worst-case badges must render without a tasks tab: ${JSON.stringify(badges)}`);
   for (const width of [900, 641, 600, 583, 561, 560, 480]) {
     await page.setViewportSize({width, height: 700});
     const geom = await page.evaluate(() => {

@@ -745,9 +745,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         syncHostMetrics(snapMetrics, pushToTerm: true)
         // nil means the rows did not change. An empty array still clears every consumer.
         let rows = compact ? nil : (obj["pucks"] as? [[String: Any]] ?? [])
-        let taskRows = compact ? nil : (obj["tasks"] as? [[String: Any]] ?? [])
         updateDashboardWork(rows)
-        syncGlance(pucks: rows, usage: obj["usage"] as? [[String: Any]], tasks: taskRows, refreshPucks: rows != nil)
+        syncGlance(pucks: rows, usage: obj["usage"] as? [[String: Any]], refreshPucks: rows != nil)
         if rows != nil && (greenlight.inboxOpen || glancePop?.isShown == true) { greenlight.objectWillChange.send() }
         for w in webs where readyDash.contains(ObjectIdentifier(w)) {
             let id = ObjectIdentifier(w)
@@ -1894,18 +1893,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if let l = l1Owning(k) { return .l1(l.id) }
         return .mainCenter
     }
-    func syncGlance(pucks rows: [[String: Any]]? = nil, usage: [[String: Any]]?? = nil, tasks: [[String: Any]]? = nil, refreshPucks: Bool = true) {
+    func syncGlance(pucks rows: [[String: Any]]? = nil, usage: [[String: Any]]?? = nil, refreshPucks: Bool = true) {
         let scopes = openWindowScopes().map(\.scope)
         let scopesChanged = lastGlanceScopes != scopes
-        let allPucks = rows ?? greenlight.pucks
-        if let tasks { rawGlanceTasks = tasks }
-        let scoped = (refreshPucks || scopesChanged) ? appScopedPucks(allPucks, scopes: scopes, trees: currentTrees) : nil
-        let scopedTasks = (tasks != nil || refreshPucks || scopesChanged)
-            ? appScopedTasks(rawGlanceTasks, scopes: scopes, pucks: allPucks, trees: currentTrees)
-            : nil
+        let scoped = (refreshPucks || scopesChanged) ? appScopedPucks(rows ?? greenlight.pucks, scopes: scopes, trees: currentTrees) : nil
         lastGlanceScopes = scopes
         let asked = appScopedAskedWorkspaces
-        glance.update(pucks: scoped, usage: usage, tasks: scopedTasks, asked: asked)
+        glance.update(pucks: scoped, usage: usage, asked: asked)
         let desk = greenlight.currentDeskStatus(workingCount: glance.counts.working)
         if desk != glance.desk { glance.desk = desk }
     }
@@ -3679,7 +3673,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     private var lastThemeVarsKey = "", lastThemeVarsVal = ""
     private var pushedBellSig = "", pushedDecisionsSig = ""
     private var lastGlanceScopes = [ProjectScope]()
-    private var rawGlanceTasks: [[String: Any]] = []
 
     func pushDecisionsIfNeeded() {
         let now = Date()
@@ -3946,16 +3939,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         case .filter(let k):
             greenlight.inboxOpen = false; greenlight.settingsOpen = false
             show(); web(showing: "hex").callJS("window.mc && mc.glance", [k])
-        case .tasks:
-            greenlight.inboxOpen = false; greenlight.settingsOpen = false
-            if case let .l1(id) = selectTasksTarget(tasks: rawGlanceTasks, openWindows: openWindowScopes(), keyTarget: keyBannerTarget(),
-                                                    pucks: greenlight.pucks, trees: currentTrees),
-               let l = l1s[id] {
-                if l.down { l1Up(l) } else { presentWindow(l.w) }
-                l.web.callJS("window.mc && mc.glance", ["tasks"])
-            } else {
-                show(); web(showing: "hex").callJS("window.mc && mc.glance", ["tasks"])
-            }
         case .round:
             greenlight.inboxOpen = false; greenlight.settingsOpen = false
             show()

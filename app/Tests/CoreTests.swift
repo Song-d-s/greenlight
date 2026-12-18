@@ -4043,63 +4043,57 @@ func runGlanceOfflineUnitTests(check: (String, Bool) -> Void) {
     check("Glance: a question change recounts from the last pucks, keeping the meters and clearing stale prompt",
           g.counts.needs == before.needs + 1 && !g.meters.isEmpty && g.prompt == nil && g.promptMore == 0)
 
-    // Chief's task ledger in Glance (#646): open count, stalled count, earliest due task, due formatting, host routing, and mergeSnapshots.
-    let taskRows: [[String: Any]] = [
-        ["id": "t-1111aaaa", "status": "open", "stalled": false, "text": "Cut release notes", "due_ts": now + 7200],
-        ["id": "t-2222bbbb", "status": "waiting", "stalled": true, "text": "Unstick CI", "due_ts": now - 1800],
-        ["id": "t-3333cccc", "status": "blocked", "stalled": false, "text": "Wait on token", "due_ts": true],
-        ["id": "t-4444dddd", "status": "done", "stalled": false, "text": "Already done", "due_ts": now - 9000],
-        ["id": "t-5555eeee", "status": "dropped", "stalled": false, "text": "Dropped", "due_ts": now - 9000],
-    ]
-    let gt = glanceTasks(taskRows)
-    check("glance tasks: counts active tasks only, ignores boolean due_ts, counts stalled/blocked, picks earliest active due_ts: \(gt)",
-          gt.open == 3 && gt.stalled == 2 && gt.nextDue == GlanceTaskDue(title: "Unstick CI", dueTs: now - 1800))
-    check("glance tasks: nil or done-only tasks yield zero open and nil nextDue",
-          glanceTasks(nil) == GlanceTasks() && glanceTasks([["id": "t-done0001", "status": "done", "text": "Done"]]) == GlanceTasks())
-    check("glance due text: formats due now, upcoming, overdue, and non-finite/extreme values safely",
-          glanceDueText(GlanceTaskDue(title: "A", dueTs: now + 20), now: now) == "due now"
-          && glanceDueText(GlanceTaskDue(title: "B", dueTs: now + 7200), now: now) == "in 2h"
-          && glanceDueText(GlanceTaskDue(title: "C", dueTs: now - 1800), now: now) == "overdue 30m"
-          && glanceDueText(GlanceTaskDue(title: "D", dueTs: now + 3 * 86400), now: now) == "in 3d"
-          && glanceDueText(GlanceTaskDue(title: "NaN", dueTs: .nan), now: now) == "due now"
-          && glanceDueText(GlanceTaskDue(title: "Inf", dueTs: .infinity), now: now) == "due now"
-          && glanceDueText(GlanceTaskDue(title: "Huge", dueTs: 1e20), now: now) == "in 36500d")
-    check("isValidTaskID: accepts t-<hex> and rejects shell metacharacters or short prefixes",
-          isValidTaskID("t-deadbeef") && !isValidTaskID("t-ab") && !isValidTaskID("t-dead;rm") && !isValidTaskID("../t-deadbeef"))
-    check("resolveTaskHost: routes single-snapshot server tasks to primaryHost even from a local-scoped window",
-          resolveTaskHost(id: "t-1111aaaa", explicit: nil, serverTasks: [["id": "t-1111aaaa"]], localTasks: nil, primaryHost: "srv", fallbackHost: "local") == "srv"
-          && resolveTaskHost(id: "t-2222bbbb", explicit: nil, serverTasks: nil, localTasks: [["id": "t-2222bbbb"]], primaryHost: "srv", fallbackHost: "srv") == "local"
-          && resolveTaskHost(id: "t-1111aaaa", explicit: "local", serverTasks: [["id": "t-1111aaaa"]], localTasks: nil, primaryHost: "srv", fallbackHost: "srv") == "local")
-    g.update(tasks: taskRows, asked: [])
-    check("Glance.update(tasks:): refreshes published open task count and nextDue",
-          g.tasks.open == 3 && g.tasks.stalled == 2 && g.tasks.nextDue?.title == "Unstick CI")
-
     let merged = mergeSnapshots(
-        ["ts": 2, "scanned": 2, "pucks": [], "trees": [], "tasks": [["id": "t-1111aaaa", "text": "Primary"]]],
-        ["ts": 1, "scanned": 1, "pucks": [], "trees": [], "tasks": [["id": "t-1111aaaa", "text": "Dup"], ["id": "t-2222bbbb", "text": "Local"]]],
+        ["ts": 2, "scanned": 2,
+         "pucks": [["name": "srv-ws", "path": "/srv/ws"]],
+         "trees": [["name": "srv-tree", "path": "/srv/t"]],
+         "tasks": [["id": "t-1111aaaa", "text": "Primary legacy"]]],
+        ["ts": 1, "scanned": 1,
+         "pucks": [["name": "local-ws", "path": "/local/ws"]],
+         "trees": [["name": "local-tree", "path": "/local/t"]],
+         "tasks": [["id": "t-2222bbbb", "text": "Secondary legacy"]]],
         primaryHost: "srv", secondaryHost: "local"
     )
-    let mergedTasks = merged?["tasks"] as? [[String: Any]] ?? []
-    check("mergeSnapshots: merges and deduplicates tasks with _runHost tags",
-          mergedTasks.count == 2
-          && mergedTasks[0]["id"] as? String == "t-1111aaaa" && mergedTasks[0]["_runHost"] as? String == "srv"
-          && mergedTasks[1]["id"] as? String == "t-2222bbbb" && mergedTasks[1]["_runHost"] as? String == "local")
+    let mergedPucks = merged?["pucks"] as? [[String: Any]] ?? []
+    let mergedTrees = merged?["trees"] as? [[String: Any]] ?? []
+    check("mergeSnapshots: omits removed tasks from both hosts while preserving merged pucks, trees, and timestamps (#754)",
+          merged != nil
+          && merged?["tasks"] == nil
+          && merged?["ts"] as? Int == 2 && merged?["scanned"] as? Int == 2
+          && mergedPucks.count == 2
+          && mergedPucks[0]["name"] as? String == "srv-ws" && mergedPucks[0]["_runHost"] as? String == "srv"
+          && mergedPucks[1]["name"] as? String == "local-ws" && mergedPucks[1]["_runHost"] as? String == "local"
+          && mergedTrees.count == 2
+          && mergedTrees[0]["_runHost"] as? String == "srv" && mergedTrees[1]["_runHost"] as? String == "local")
 
-    // DashStreamState.delta applies updated `tasks` from delta frames instead of leaving stale initial tasks.
     var streamState = DashStreamState()
-    _ = streamState.apply(["kind": "full", "seq": 1, "rev": "s:1", "ts": 100, "scanned": 100, "pucks": [], "trees": [],
-                           "tasks": [["id": "t-1111aaaa", "status": "open", "text": "Initial"]]])
-    let deltaAction = streamState.apply(["kind": "delta", "seq": 2, "base_seq": 1, "rev": "s:2", "ts": 105,
-                                         "tasks": [["id": "t-1111aaaa", "status": "done", "text": "Initial"],
-                                                   ["id": "t-2222bbbb", "status": "open", "text": "Added"]]])
-    var deltaTaskCount = 0, deltaFirstStatus = ""
-    if case .update(let snap, _, let snapChanged, _, _, _) = deltaAction, snapChanged,
-       let ts = snap?["tasks"] as? [[String: Any]] {
-        deltaTaskCount = ts.count
-        deltaFirstStatus = ts.first?["status"] as? String ?? ""
+    let fullAction = streamState.apply(["kind": "full", "seq": 1, "rev": "s:1", "ts": 100, "scanned": 100,
+                                        "pucks": [["name": "ws-a"]], "trees": [],
+                                        "tasks": [["id": "t-1111aaaa", "text": "Legacy"]]])
+    var fullOK = false
+    if case .update(let snap?, _, let snapChanged, _, _, _) = fullAction {
+        fullOK = snapChanged && snap["tasks"] == nil
+            && snap["scanned"] as? Int == 100
+            && (snap["pucks"] as? [[String: Any]])?.count == 1
     }
-    check("DashStreamState.delta: carries updated tasks on delta frames (\(deltaTaskCount), \(deltaFirstStatus))",
-          deltaTaskCount == 2 && deltaFirstStatus == "done")
+    let noopDelta = streamState.apply(["kind": "delta", "seq": 2, "base_seq": 1, "rev": "s:1", "ts": 102,
+                                       "tasks": [["id": "t-2222bbbb", "text": "Ignored same-rev"]]])
+    var noopDeltaOK = false
+    if case .update(let snap, _, let snapChanged, _, _, _) = noopDelta {
+        noopDeltaOK = snap == nil && !snapChanged
+    }
+    let deltaAction = streamState.apply(["kind": "delta", "seq": 3, "base_seq": 2, "rev": "s:2", "ts": 105, "scanned": 110,
+                                         "tasks": [["id": "t-3333cccc", "text": "Ignored on board delta"]]])
+    var deltaOK = false
+    if case .update(let snap?, _, let snapChanged, _, _, _) = deltaAction {
+        deltaOK = snapChanged && snap["tasks"] == nil
+            && snap["rev"] as? String == "s:2"
+            && snap["scanned"] as? Int == 110
+    }
+    check("DashStreamState: strips legacy tasks on full, ignores tasks-only delta without boardChanged, and keeps non-task deltas (#754)",
+          fullOK && noopDeltaOK && deltaOK)
+    check("SettingsView: reframes task-stalled delivery label to Chief's TODO (#754)",
+          SettingsView.deliveryTitle["task-stalled"] == "Chief's TODO stalled")
 }
 
 /// The open glance re-inks when light/dark flips under it: drawn after a flip, it matches a glance opened fresh in that appearance,
@@ -4108,10 +4102,8 @@ func runGlanceRenderUnitTests(_ c: Core, check: (String, Bool) -> Void) {
     let keep = ud.string(forKey: "appearance"), keepApp = NSApp.appearance
     defer { c.restyle { ud.set(keep, forKey: "appearance") }; NSApp.appearance = keepApp }
     let g = Glance()
-    let now = Date().timeIntervalSince1970
     g.update(usage: [["id": "claude", "name": "Claude", "state": "ok", "windows": [["label": "5h", "pct": 42], ["label": "Week", "pct": 81]]],
                      ["id": "codex", "name": "Codex", "state": "failed", "windows": [["label": "5h", "pct": 100]]]],
-             tasks: [["id": "t-1111aaaa", "status": "open", "stalled": false, "text": "Ship release notes", "due_ts": now + 7200]],
              asked: [])
     func flip(_ mode: String) { c.restyle { ud.set(mode, forKey: "appearance") }; NSApp.appearance = appAppearance }  // as Settings › Appearance does
     func open() -> (NSWindow, NSHostingView<GlanceView>) {
@@ -5538,90 +5530,6 @@ func runProjectNotificationTests(check: (String, Bool) -> Void) {
           && !scopeInputsReady(hasNarrowed: true, projectsLoaded: true, macSide: true, serverBoard: true, serverTrees: false, serverTreesDone: false, localBoard: true, localTrees: true, localTreesDone: true)
           && scopeInputsReady(hasNarrowed: true, projectsLoaded: true, macSide: true, serverBoard: true, serverTrees: false, serverTreesDone: true, localBoard: true, localTrees: true, localTreesDone: true)
           && scopeInputsReady(hasNarrowed: true, projectsLoaded: false, macSide: true, serverBoard: false, serverTrees: false, serverTreesDone: false, localBoard: false, localTrees: false, localTreesDone: false, timedOut: true))
-
-    // 11. appScopedTasks, Glance task counts across single/multi-window project switches, and selectTasksTarget (#737)
-    let taskPucks: [[String: Any]] = [
-        ["name": "fix-login", "path": "/wt/auth/fix-login", "repo": "auth", "project": "acme/auth", "_runHost": "devbox"],
-        ["name": "add-metrics", "path": "/wt/metrics/add-metrics", "repo": "metrics", "project": "acme/metrics", "_runHost": "devbox"],
-        ["name": "metrics", "path": "/wt/metrics/metrics", "repo": "metrics", "project": "acme/metrics", "_runHost": "devbox"],
-        ["name": "fix-billing", "path": "/wt/billing/fix-billing", "repo": "billing", "project": "acme/billing", "_runHost": "devbox"],
-        ["name": "same-ws", "path": "/shared/wt", "repo": "auth", "project": "acme/auth", "_runHost": "devbox"],
-        ["name": "same-ws", "path": "/shared/wt", "repo": "metrics", "project": "acme/metrics", "_runHost": "local"],
-        ["name": "shared-idle", "path": "/wt/metrics/shared-idle", "repo": "metrics", "project": "acme/metrics", "_runHost": "devbox"],
-    ]
-    let taskTrees: [[String: Any]] = [
-        ["name": "shared-idle", "path": "/wt/auth/shared-idle", "project": "auth", "branch": "feat/auth-idle", "_runHost": "devbox"],
-    ]
-    let sampleTasks: [[String: Any]] = [
-        ["id": "t-auth-ws", "status": "open", "stalled": true, "text": "Fix auth CI", "due_ts": 1_800_001_000,
-         "links": ["workspaces": ["fix-login"]], "projects": ["acme/auth"], "paths": ["/wt/auth/fix-login"], "_runHost": "devbox"],
-        ["id": "t-auth-gone", "status": "open", "stalled": false, "text": "Follow up auth cleanup",
-         "links": ["workspaces": ["gone-auth"]], "projects": ["acme/auth"], "paths": ["/wt/auth/gone-auth"], "_runHost": "devbox"],
-        ["id": "t-auth-slash", "status": "open", "stalled": false, "text": "Slashed branch in auth",
-         "links": ["workspaces": ["feat/metrics"]], "projects": ["acme/auth"], "_runHost": "devbox"],
-        ["id": "t-auth-idle", "status": "open", "stalled": false, "text": "Auth idle tree task",
-         "links": ["workspaces": ["shared-idle"]], "_runHost": "devbox"],
-        ["id": "t-auth-tree-branch", "status": "open", "stalled": false, "text": "Auth tree branch task",
-         "links": ["workspaces": ["feat/auth-idle"]], "_runHost": "devbox"],
-        ["id": "t-bad-url", "status": "open", "stalled": false, "text": "Malformed URL task",
-         "links": ["workspaces": [] as [String], "mr": "http://[bad/acme/metrics#1"], "_runHost": "devbox"],
-        ["id": "t-met-mr", "status": "open", "stalled": false, "text": "Watch metrics PR", "due_ts": 1_800_000_500,
-         "links": ["workspaces": [] as [String], "mr": "https://github.com/acme/metrics/pull/42"], "_runHost": "devbox"],
-        ["id": "t-met-issue-url", "status": "waiting", "stalled": false, "text": "Watch self-hosted metrics issue",
-         "links": ["workspaces": [] as [String], "issue": "https://git.corp.example/acme/metrics/-/issues/9"], "_runHost": "devbox"],
-        ["id": "t-bill-unlinked", "status": "waiting", "stalled": false, "text": "Billing unlinked task",
-         "links": ["workspaces": [] as [String]], "projects": ["acme/billing"], "_runHost": "devbox"],
-        ["id": "t-other-org", "status": "open", "stalled": false, "text": "Other org auth",
-         "links": ["workspaces": [] as [String], "mr": "otherorg/auth#7"], "_runHost": "devbox"],
-        ["id": "t-local-same", "status": "open", "stalled": false, "text": "Local metrics twin",
-         "links": ["workspaces": ["same-ws"]], "projects": [] as [String], "_runHost": "local"],
-        ["id": "t-dir-only", "status": "open", "stalled": false, "text": "Dir-only project task",
-         "links": ["workspaces": ["old-dir-ws"]], "paths": ["/wt/dirproj/old-dir-ws"], "_runHost": "devbox"],
-        ["id": "t-global", "status": "waiting", "stalled": false, "text": "Global reminder",
-         "links": ["workspaces": [] as [String]], "projects": [] as [String], "_runHost": "devbox"],
-    ]
-    let allTaskIDs = Set(appScopedTasks(sampleTasks, scopes: [.all], pucks: taskPucks, trees: taskTrees, defaultHost: "devbox").compactMap { $0["id"] as? String })
-    let authTaskIDs = Set(appScopedTasks(sampleTasks, scopes: [authScope], pucks: taskPucks, trees: taskTrees, defaultHost: "devbox").compactMap { $0["id"] as? String })
-    let metTaskIDs = Set(appScopedTasks(sampleTasks, scopes: [metricsScope], pucks: taskPucks, trees: taskTrees, defaultHost: "devbox").compactMap { $0["id"] as? String })
-    let unionTaskIDs = Set(appScopedTasks(sampleTasks, scopes: [authScope, metricsScope], pucks: taskPucks, trees: taskTrees, defaultHost: "devbox").compactMap { $0["id"] as? String })
-    let dirScope = ProjectScope(paths: [], repos: [], dirs: ["/wt/dirproj"])
-    let dirTaskIDs = Set(appScopedTasks(sampleTasks, scopes: [dirScope], pucks: taskPucks, trees: taskTrees, defaultHost: "devbox").compactMap { $0["id"] as? String })
-    check("appScopedTasks: single, union, namesake-org exclusion, slashed-branch, idle-tree, tree-branch, URL fallback, dual-host, dir-only & global tasks",
-          allTaskIDs.count == sampleTasks.count
-          && authTaskIDs == ["t-auth-ws", "t-auth-gone", "t-auth-slash", "t-auth-idle", "t-auth-tree-branch", "t-bad-url", "t-global"]
-          && metTaskIDs == ["t-auth-idle", "t-bad-url", "t-met-mr", "t-met-issue-url", "t-local-same", "t-global"]
-          && unionTaskIDs == ["t-auth-ws", "t-auth-gone", "t-auth-slash", "t-auth-idle", "t-auth-tree-branch", "t-bad-url", "t-met-mr", "t-met-issue-url", "t-local-same", "t-global"]
-          && dirTaskIDs == ["t-dir-only", "t-bad-url", "t-global"])
-
-    // Glance updates open/stalled/nextDue as window scopes switch, and clears to 0 on an empty project.
-    let g = Glance()
-    g.update(tasks: appScopedTasks(sampleTasks, scopes: [authScope], pucks: taskPucks, trees: taskTrees, defaultHost: "devbox"), asked: [])
-    let gAuth = g.tasks
-    g.update(tasks: appScopedTasks(sampleTasks, scopes: [metricsScope], pucks: taskPucks, trees: taskTrees, defaultHost: "devbox"), asked: [])
-    let gMet = g.tasks
-    g.update(tasks: appScopedTasks(sampleTasks, scopes: [authScope, metricsScope], pucks: taskPucks, trees: taskTrees, defaultHost: "devbox"), asked: [])
-    let gUnion = g.tasks
-    let emptyScope = ProjectScope(paths: [], repos: ["empty-proj"], dirs: [])
-    let noGlobalTasks = sampleTasks.filter { !["t-global", "t-bad-url"].contains($0["id"] as? String ?? "") }
-    g.update(tasks: appScopedTasks(noGlobalTasks, scopes: [emptyScope], pucks: taskPucks, trees: taskTrees, defaultHost: "devbox"), asked: [])
-    let gEmpty = g.tasks
-    check("Glance tasks: open/stalled/nextDue update across project switches and multi-window unions",
-          gAuth.open == 7 && gAuth.stalled == 1 && gAuth.nextDue?.title == "Fix auth CI"
-          && gMet.open == 6 && gMet.stalled == 0 && gMet.nextDue?.title == "Watch metrics PR"
-          && gUnion.open == 10 && gUnion.stalled == 1 && gUnion.nextDue?.title == "Watch metrics PR"
-          && gEmpty.open == 0 && gEmpty.stalled == 0 && gEmpty.nextDue == nil)
-
-    // selectTasksTarget routes Glance .tasks tap to the window whose scope actually has open tasks.
-    let metOnlyTasks = sampleTasks.filter { ($0["id"] as? String) == "t-met-mr" }
-    let taskWins = [
-        OpenWindowScope(target: .mainCenter, scope: authScope),
-        OpenWindowScope(target: .l1(2), scope: metricsScope),
-    ]
-    let pickedL1 = selectTasksTarget(tasks: metOnlyTasks, openWindows: taskWins, keyTarget: .mainCenter, pucks: taskPucks, trees: taskTrees, defaultHost: "devbox")
-    let pickedKeyL1 = selectTasksTarget(tasks: sampleTasks, openWindows: taskWins, keyTarget: .l1(2), pucks: taskPucks, trees: taskTrees, defaultHost: "devbox")
-    let pickedMain = selectTasksTarget(tasks: sampleTasks, openWindows: taskWins, keyTarget: nil, pucks: taskPucks, trees: taskTrees, defaultHost: "devbox")
-    check("selectTasksTarget: routes to L1 when main window has no open tasks, prefers key window when both have tasks",
-          pickedL1 == .l1(2) && pickedKeyL1 == .l1(2) && pickedMain == .mainCenter)
 
     // Cleanup pings forward kind in Core.asked and do not lift workspaces in App.askedWorkspaces.
     let cClean = Core()
