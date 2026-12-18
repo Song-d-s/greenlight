@@ -2795,3 +2795,89 @@ def test_agy_fallback_passes_valid_model_flag_for_explorer_and_patcher(gl_home, 
         assert seen_cmds[0][seen_cmds[0].index("--model") + 1] == bughunt.harness.DEFAULT_AGY_MODEL
         log_text = (run_dir / "llm-explorer.log").read_text()
         assert "engine=agy rc=0 status=ok" in log_text, log_text
+
+
+def test_run_backend_fuzz_uses_fresh_subprocess_when_not_in_sys_modules(tmp_path):
+    """Nightly --pull updates scripts/ on disk after bughunt.py already imported greenlight/ade_common;
+    run_backend_fuzz must run fuzz_backend.py in a real fresh subprocess so stale parent sys.modules never leak."""
+    scripts_dir = tmp_path / "scripts"
+    scripts_dir.mkdir()
+    (scripts_dir / "ade_common.py").write_text("def agent_said():\n    return 'fresh-from-disk'\n", encoding="utf-8")
+    stub = scripts_dir / "fuzz_backend.py"
+    stub.write_text(
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "sys.path.insert(0, str(Path(__file__).resolve().parent))\n"
+        "import ade_common\n"
+        "assert ade_common.agent_said() == 'fresh-from-disk'\n"
+        "mode = os.environ.get('STUB_MODE', 'finding')\n"
+        "seed = sys.argv[sys.argv.index('--seed') + 1]\n"
+        "assert '--json' in sys.argv\n"
+        "if mode == 'clean':\n"
+        "    print('[]')\n"
+        "    sys.exit(0)\n"
+        "if mode == 'empty_fail':\n"
+        "    print('[]')\n"
+        "    sys.stderr.write('unexpected exit 1\\n')\n"
+        "    sys.exit(1)\n"
+        "if mode == 'bad_json':\n"
+        "    print('x' * 2000 + 'partial-stdout-payload')\n"
+        "    sys.stderr.buffer.write(b'\\xff\\xfeImportError: boom\\n')\n"
+        "    sys.exit(2)\n"
+        "print(json.dumps([{\n"
+        "    'oracle': 'python_exception', 'track': 'backend_fuzz', 'fixture': 'tmux_bridge',\n"
+        "    'title': f'TOCTOU crash seed={seed}', 'summary': 'boom', 'details': 'tb',\n"
+        "    'where': 'scripts/ade_basement.py:152:tmux', 'reproducible': True,\n"
+        "    'repro_cmd': f'python3 scripts/fuzz_backend.py --seed {seed} --suite tmux_bridge',\n"
+        "}]))\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+
+    saved_fb = sys.modules.pop("fuzz_backend", None)
+    # Plant a stale ade_common in parent sys.modules (simulating pre-pull import) without agent_said
+    stale_ade_common = type(sys)("ade_common")
+    try:
+        with mock.patch.object(bughunt, "ROOT", tmp_path), \
+             mock.patch.dict(sys.modules, {"ade_common": stale_ade_common}):
+            # Real subprocess: ignores stale parent ade_common, parses exit-1 JSON findings
+            with mock.patch.dict(os.environ, {"STUB_MODE": "finding"}):
+                hits = bughunt.run_backend_fuzz(seed=20261218)
+            assert len(hits) == 1 and hits[0]["title"] == "TOCTOU crash seed=20261218" and hits[0]["reproducible"] is True
+            assert "fuzz_backend" not in sys.modules  # stayed out-of-process
+
+            # Real subprocess: clean exit 0 with empty JSON list -> no findings
+            with mock.patch.dict(os.environ, {"STUB_MODE": "clean"}):
+                assert bughunt.run_backend_fuzz(seed=7) == []
+
+            # Real subprocess: exit 1 with empty JSON list -> harness_error (never silently dropped)
+            with mock.patch.dict(os.environ, {"STUB_MODE": "empty_fail"}):
+                empty_fail = bughunt.run_backend_fuzz(seed=8)
+            assert len(empty_fail) == 1 and empty_fail[0]["oracle"] == "harness_error"
+            assert "unexpected exit 1" in empty_fail[0]["details"]
+
+            # Real subprocess: abnormal exit with both stderr and stdout -> harness_error keeps both
+            with mock.patch.dict(os.environ, {"STUB_MODE": "bad_json"}):
+                err_hits = bughunt.run_backend_fuzz(seed=9)
+            assert len(err_hits) == 1 and err_hits[0]["oracle"] == "harness_error"
+            assert "ImportError: boom" in err_hits[0]["details"]
+            assert "partial-stdout-payload" in err_hits[0]["details"]
+
+            # TimeoutExpired -> harness_error with decoded partial output
+            with mock.patch.object(
+                bughunt.subprocess, "run",
+                side_effect=subprocess.TimeoutExpired(["python3"], 180, output=b"partial-out", stderr=b"partial-err"),
+            ):
+                to_hits = bughunt.run_backend_fuzz(seed=10)
+            assert len(to_hits) == 1 and to_hits[0]["oracle"] == "harness_error"
+            assert "timed out" in to_hits[0]["title"]
+            assert "partial-err" in to_hits[0]["details"] and "partial-out" in to_hits[0]["details"]
+
+            # Real OSError (missing executable) -> harness_error
+            with mock.patch.object(bughunt.sys, "executable", str(tmp_path / "no-such-python")):
+                os_hits = bughunt.run_backend_fuzz(seed=11)
+            assert len(os_hits) == 1 and os_hits[0]["oracle"] == "harness_error"
+            assert "FileNotFoundError" in os_hits[0]["title"]
+    finally:
+        if saved_fb is not None:
+            sys.modules["fuzz_backend"] = saved_fb
