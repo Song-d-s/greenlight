@@ -23,7 +23,7 @@ find ~ -maxdepth 1 -name '.greenlight-stage.??????' -mmin +60 -exec rm -rf {} + 
 mkdir -p ~/Applications; stage=$(mktemp -d ~/.greenlight-stage.$$.XXXXXX) app=$stage/$name.app
 bin=$(mktemp -t greenlight-build)
 t=""
-trap 'rm -rf "$bin" "$stage" ${t:+"$t"}' EXIT
+trap 'rm -rf "$bin" "$bin.dSYM" "$stage" ${t:+"$t"}' EXIT
 # The signer first: a cert that can't sign fails the build in a second, not after the compile.
 # Ad-hoc signing changes the app's identity every build, so macOS asks for the mic and speech again. Without an Apple
 # Development cert (below), a self-signed "Greenlight Dev" one keeps those, though not the Keychain keys. It lives in its own
@@ -81,7 +81,10 @@ if [ -z "$tc" ]; then
   tc=/Library/Developer/CommandLineTools; SDKROOT=$(./sdk.sh); export SDKROOT
 fi
 # Production builds compile ONLY Sources/*.swift without -DGREENLIGHT_TESTS so Tests/*.swift never ships in Greenlight.app.
-DEVELOPER_DIR="$tc" swiftc "$([ -n "$dev" ] && echo -Onone || echo -O)" Sources/*.swift -o "$bin"
+# Dev builds (GREENLIGHT_DEV) add -g (and get-task-allow below) so `sample`, `xctrace`, and `scripts/prof.py app` get full Swift frames without shipping local paths or larger binaries in release builds.
+swift_args=(-O)
+[ -n "$dev" ] && swift_args=(-g -Onone)
+DEVELOPER_DIR="$tc" swiftc "${swift_args[@]}" Sources/*.swift -o "$bin"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Helpers"
 mv "$bin" "$app/Contents/MacOS/$name"
 if [ -f Tools/gl-sim.swift ]; then
@@ -104,15 +107,24 @@ gl_sign_helper() {
   fi
 }
 gl_sign_helper
-if [ -n "$team" ] && codesign -fs "$apple" --timestamp=none -r="designated => anchor apple generic and certificate leaf[subject.OU] = \"$team\" and certificate leaf[subject.CN] = \"$cn\"" "$app"; then :
+ent_args=()
+if [ -n "$dev" ]; then
+  cat > "$stage/dev.entitlements" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>com.apple.security.get-task-allow</key><true/></dict></plist>
+PLIST
+  ent_args=(--entitlements "$stage/dev.entitlements")
+fi
+if [ -n "$team" ] && codesign -fs "$apple" --timestamp=none ${ent_args[@]+"${ent_args[@]}"} -r="designated => anchor apple generic and certificate leaf[subject.OU] = \"$team\" and certificate leaf[subject.CN] = \"$cn\"" "$app"; then :
 elif [ -n "$apple" ]; then
   # not Greenlight Dev instead: a build signed by the other one has a requirement your mic, speech and Keychain grants don't match
   echo "build.sh: error: signing with \"$cn\" failed: unlock the login keychain (it is locked over ssh), or click Always Allow when codesign asks on the Mac's screen, then build again" >&2; exit 1
 elif [ -z "$devid" ]; then
-  echo "build.sh: no signing cert; signing ad hoc (macOS will ask for the mic, speech and Keychain again)" >&2; codesign -fs - "$app"
+  echo "build.sh: no signing cert; signing ad hoc (macOS will ask for the mic, speech and Keychain again)" >&2; codesign -fs - ${ent_args[@]+"${ent_args[@]}"} "$app"
 else
-  codesign -fs "$devid" --keychain "$kc" "$app" ||
-    { echo "build.sh: signing with Greenlight Dev failed; signing ad hoc (macOS will ask for the mic, speech and Keychain again)" >&2; codesign -fs - "$app"; }
+  codesign -fs "$devid" --keychain "$kc" ${ent_args[@]+"${ent_args[@]}"} "$app" ||
+    { echo "build.sh: signing with Greenlight Dev failed; signing ad hoc (macOS will ask for the mic, speech and Keychain again)" >&2; codesign -fs - ${ent_args[@]+"${ent_args[@]}"} "$app"; }
 fi
 # The old one goes with the staging folder, or back if the new one can't go in (unless another build put its own there meanwhile)
 [ ! -e "$dest" ] || mv "$dest" "$stage/old.app"
