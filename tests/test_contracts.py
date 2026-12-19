@@ -68,6 +68,54 @@ def test_swift_to_js_bridge_exports_exist():
     assert {"wait", "hold", "chart", "html"} <= _swift_bridge_calls(swift, "stage")
 
 
+def _posted_js_commands(html_path: Path) -> set[str]:
+    """Extract literal `cmd` names from `post({cmd: ...})` and `webkit.messageHandlers.*.postMessage({cmd: ...})`."""
+    text = html_path.read_text(encoding="utf-8")
+    return set(
+        re.findall(
+            r"""(?:\bpost|webkit\.messageHandlers\.[A-Za-z0-9_]+\.postMessage)\s*\(\s*\{[^}]*?\bcmd\s*:\s*["']([A-Za-z0-9_]+)["']""",
+            text,
+            re.S,
+        )
+    )
+
+
+def _swift_command_enum_cases(bridge_src: str, enum_name: str) -> tuple[set[str], set[str]]:
+    """Return `(enum_cases, decode_cases)` for a typed inbound command enum in BridgeContract.swift."""
+    m = re.search(rf"\benum\s+{enum_name}\s*\{{", bridge_src)
+    assert m, f"Could not find enum {enum_name} in BridgeContract.swift"
+    block = check_safety._extract_brace_block(bridge_src, m.end() - 1)
+    m_dec = re.search(r"\bstatic\s+func\s+decode\b[^{]*\{", block)
+    assert m_dec, f"Could not find static func decode in {enum_name}"
+    header = block[: m_dec.start()]
+    decode_body = check_safety._extract_brace_block(block, m_dec.end() - 1)
+    enum_cases = set(re.findall(r"^\s*case\s+`?([A-Za-z0-9_]+)`?", header, re.M))
+    decode_cases = set(re.findall(r'\bcase\s+"([A-Za-z0-9_]+)"\s*:', decode_body))
+    return enum_cases, decode_cases
+
+
+def test_js_to_swift_bridge_commands_exist():
+    """Every literal `cmd` posted from dashboard.html / terminal.html must have a typed case in BridgeContract.swift."""
+    bridge_src = _read("app/Sources/BridgeContract.swift")
+    for rel, enum_name in (
+        ("app/dashboard.html", "DashboardCommand"),
+        ("app/terminal.html", "TerminalCommand"),
+    ):
+        posted = _posted_js_commands(ROOT / rel)
+        assert posted, f"Expected JS -> Swift post({{cmd: ...}}) calls in {rel}"
+        enum_cases, decode_cases = _swift_command_enum_cases(bridge_src, enum_name)
+        assert enum_cases == decode_cases, (
+            f"{enum_name} enum cases and decode() branches drifted: "
+            f"enum-only={sorted(enum_cases - decode_cases)}, decode-only={sorted(decode_cases - enum_cases)}"
+        )
+        missing = posted - enum_cases
+        assert not missing, f"{rel} posts cmd(s) missing from {enum_name}: {sorted(missing)}"
+
+    app_src = _read("app/Sources/App.swift")
+    assert "WeakScriptMessageProxy(self)" in app_src
+    assert "userContentController.add(self," not in app_src
+
+
 def _swift_code_only(text: str, literals: list[str] | None = None) -> str:
     """Swift source with `//` and (nested) `/* */` comments dropped and each string literal (interpolations included)
     reduced to `""`, so a `reload()`, `}` or `//` inside either can't be read as code. The line count is kept.
@@ -204,6 +252,7 @@ def test_model_selector_swift_contracts():
         for name in ("SettingsMacPanes.swift", "SettingsHostPanes.swift", "SettingsView.swift", "Views.swift")
     )
     catalog_src = _read("app/Sources/ModelCatalog.swift")
+    harnesses_gen_swift = _read("app/Sources/HarnessesGen.swift")
 
     # Command Line Tools swiftc has no SwiftUI macro plugin: @State and @Observable are disallowed
     assert "@State " not in selector_src and "@Observable" not in selector_src
@@ -218,9 +267,10 @@ def test_model_selector_swift_contracts():
     assert errs == []
     m_mfg = re.search(r"enum ModelManufacturer.*?^\}", catalog_src, re.S | re.M)
     m_ico = re.search(r"func modelIcon\(.*?^\}", catalog_src, re.S | re.M)
-    m_har = re.search(r"func harnessIcon\(.*?^\}", catalog_src, re.S | re.M)
+    m_har = re.search(r"static let marks: \[String: String\] = \[(.*?)\]", harnesses_gen_swift, re.S)
     assert m_mfg and m_ico and m_har
-    referenced = set(re.findall(r'return\s+"([a-z0-9-]+)"', m_mfg.group(0) + "\n" + m_ico.group(0) + "\n" + m_har.group(0)))
+    referenced = set(re.findall(r'return\s+"([a-z0-9-]+)"', m_mfg.group(0) + "\n" + m_ico.group(0)))
+    referenced.update(re.findall(r':\s*"([a-z0-9-]+)"', m_har.group(1)))
     assert referenced and referenced <= set(available_icons), f"unknown icons: {referenced - set(available_icons)}"
 
 
@@ -238,6 +288,7 @@ def test_session_id_and_resume_contracts_across_python_swift_and_js():
 
     iv_swift = _read("app/Sources/InputValidation.swift")
     sessions_js = _read("app/web/shared/sessions.js")
+    harnesses_gen_js = _read("app/web/shared/harnesses_gen.js")
     dash_html = _read("app/dashboard.html")
     term_html = _read("app/terminal.html")
 
@@ -247,8 +298,10 @@ def test_session_id_and_resume_contracts_across_python_swift_and_js():
     assert r"\Amc-[\w-]{1,64}\z" in iv_swift
     assert "// web:sessions:start" in dash_html and "// web:sessions:end" in dash_html
     assert "// web:sessions:start" in term_html and "// web:sessions:end" in term_html
+    assert '<script id="harnesses-gen">' in dash_html and '<script id="harnesses-gen">' in term_html
+    assert "HARNESS_RESUME_ID" in sessions_js
     for h_name in harness.H:
-        assert f"{h_name}:" in sessions_js, f"missing RESUME_ID entry for harness {h_name}"
+        assert f"{h_name}:" in harnesses_gen_js, f"missing HARNESS_RESUME_ID entry for harness {h_name}"
 
 
 def test_thinking_visual_parity_between_swift_and_stage_html():
@@ -312,10 +365,10 @@ _HARNESS_LIST_SITES = [  # (file, regex whose group 1 holds the list, names it m
     ("scripts/uitest.py", r"stub_harnesses = .*? in \((.*?)\)\}", ()),
     ("scripts/uitest.py", r"for name in \((.*?)\):\n\s+p = bindir / name", ("claude", "codex")),  # those two have their own stubs
     ("app/Sources/App.swift", r'd\["harness"\] as\? String, \[(.*?)\]\.contains', ()),
-    ("app/Sources/ModelCatalog.swift", r"^let models = \[(.*?)\]$", ()),  # each harness's "default" entry
-    ("app/Sources/ModelCatalog.swift", r"let knownHarnesses: Set<String> = \[(.*?)\]", ()),
-    ("app/Sources/ModelCatalog.swift", r"let harnessFallbackOrder = \[(.*?)\]", ()),
-    ("app/Sources/ModelCatalog.swift", r"func harnessDisplayName\((.*?)^\}", ()),
+    ("app/Sources/HarnessesGen.swift", r"static let bundledModels: \[\(String, String\)\] = \[(.*?)\n    \]", ()),  # each harness's "default" entry
+    ("app/Sources/HarnessesGen.swift", r"static let knownHarnesses: Set<String> = \[(.*?)\]", ()),
+    ("app/Sources/HarnessesGen.swift", r"static let fallbackOrder: \[String\] = \[(.*?)\]", ()),
+    ("app/Sources/HarnessesGen.swift", r"static func displayName\((.*?)\n    \}", ()),
     ("app/dashboard.html", r"const HARNESS = \{(.*?)\};", ()),
     ("app/terminal.html", r"const KNOWN_AGENTS = new Set\(\[(.*?)\]\)", ()),
     ("app/terminal.html", r"const agentLabel = a => \(\{(.*?)\}\[", ()),

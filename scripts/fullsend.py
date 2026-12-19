@@ -34,8 +34,23 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
 
-STATE = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
-FILE = STATE / "fullsend.json"
+from _gl import paths as _paths
+
+
+def _state() -> Path:
+    return globals().get("STATE") or _paths.home()
+
+
+def _file() -> Path:
+    return globals().get("FILE") or (_state() / "fullsend.json")
+
+
+def __getattr__(name: str):
+    if name == "STATE":
+        return _paths.home()
+    if name == "FILE":
+        return _paths.state_path("fullsend.json")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 DEFAULTS = {"model": "claude-opus-5-5", "effort": "high"}
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 DEFAULT_MIN_CONFIDENCE = 0.75
@@ -54,7 +69,7 @@ def norm(path):
 
 def load():
     try:
-        data = json.loads(FILE.read_text())
+        data = json.loads(_file().read_text())
     except (OSError, ValueError):
         return {"members": {}}
     if not (isinstance(data, dict) and isinstance(data.get("members"), dict)):
@@ -65,8 +80,9 @@ def load():
 
 @contextlib.contextmanager
 def _lock(name="fullsend.lock"):
-    STATE.mkdir(parents=True, exist_ok=True)
-    with (STATE / name).open("w") as fh:
+    st = _state()
+    st.mkdir(parents=True, exist_ok=True)
+    with (st / name).open("w") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
         yield
 
@@ -169,7 +185,7 @@ def set_member(path, name, card, on, prev_steward=False, wid="", branch="", *, j
             if not cur:
                 return None, False
             del m[key]
-        _write(FILE, data)
+        _write(_file(), data)
         if previous:
             _restore_steward(previous, automatic=False)
     diag.event("full_send", did="on" if on else "off", ws_h=diag.h(name))
@@ -191,7 +207,7 @@ def finish_join(row, expected):
         if repaired:
             ws_state.set_steward(m["card"], True, row=row)
         if m.pop("joining", False):
-            _write(FILE, data)
+            _write(_file(), data)
             return True
         return repaired
 
@@ -224,7 +240,7 @@ def remove_if_same(path, expected):
         if data["members"].get(key) != expected:
             return False
         del data["members"][key]
-        _write(FILE, data)
+        _write(_file(), data)
         _restore_steward(expected)
     diag.event("full_send", did="off", ws_h=diag.h(expected.get("name")))
     return True
@@ -273,7 +289,7 @@ def prune(rows):
                 v.pop("rebase", None)
                 cleaned = True
         if gone or cleaned:
-            _write(FILE, data)
+            _write(_file(), data)
         if gone:
             for entry in removed:
                 _restore_steward(entry)
@@ -587,7 +603,7 @@ def _save_rebase(row, record):
         if record.get("result") and (m.get("rebase") or {}).get("assignment") != record["assignment"]:
             raise ValueError("Rebase assignment changed")
         m["rebase"] = record
-        _write(FILE, data)
+        _write(_file(), data)
 
 
 def conflict_history(row, card):
@@ -770,7 +786,7 @@ def bases_to_join(rows):
 
 def conf():
     try:
-        c = json.loads((STATE / "config.json").read_text()).get("full_send")
+        c = json.loads((_state() / "config.json").read_text()).get("full_send")
     except (OSError, ValueError, AttributeError):
         c = None
     c = c if isinstance(c, dict) else {}
@@ -813,7 +829,7 @@ def _model_identity(agent, model):
 def allow_same_harness_review():
     """Whether single-harness setups opt into letting the builder's harness review/verify."""
     try:
-        c = json.loads((STATE / "config.json").read_text()).get("full_send")
+        c = json.loads((_state() / "config.json").read_text()).get("full_send")
     except (OSError, ValueError, AttributeError):
         c = None
     return isinstance(c, dict) and bool(c.get("allow_same_harness_review"))
@@ -887,7 +903,7 @@ def parse_confidence(raw):
 def min_confidence(default=DEFAULT_MIN_CONFIDENCE):
     """Configured orchestrator.min_confidence from config.json (read live), or `default` when absent or invalid."""
     try:
-        raw = json.loads((STATE / "config.json").read_text())
+        raw = json.loads((_state() / "config.json").read_text())
     except (OSError, ValueError):
         return default
     orch = raw.get("orchestrator") if isinstance(raw, dict) else None
@@ -922,7 +938,7 @@ def confidence_info(threshold=None):
 def set_min_confidence(value):
     """Persist orchestrator.min_confidence in config.json under config.lock, preserving all other keys."""
     val = parse_confidence(value)
-    f = STATE / "config.json"
+    f = _state() / "config.json"
     with _lock("config.lock"):
         try:
             d = json.loads(f.read_text())
@@ -946,7 +962,7 @@ def set_conf(model=None, effort=None):
         raise ValueError(f"not a model any harness takes: {model!r}")
     if effort is not None and effort not in EFFORTS:
         raise ValueError(f"effort is one of {', '.join(EFFORTS)}")
-    f = STATE / "config.json"
+    f = _state() / "config.json"
     with _lock("config.lock"):
         try:
             d = json.loads(f.read_text())
