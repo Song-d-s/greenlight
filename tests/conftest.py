@@ -35,12 +35,14 @@ os.environ["GREENLIGHT_ADE"] = "native"
 os.environ["GREENLIGHT_TMUX_SOCKET"] = f"gl-pytest-{os.getpid()}"  # dash.snapshot lists the app's tmux panes: never the real Basement's
 os.environ.pop("GREENLIGHT_RUN", None)
 os.environ["GREENLIGHT_USAGE"] = "off"  # usage.py: never the agents' usage APIs with your real sign-ins
+os.environ.setdefault("GREENLIGHT_WARM_CHIEF", "0")  # warm_pool: tests opt in explicitly
 os.environ["GREENLIGHT_TEST_LOCK"] = "held"  # a runner a test starts never waits on the host's real test lock
 
 
 def _patch_loaded_modules(monkeypatch, home: Path) -> None:
     """Re-bind module-level state paths for any already-imported Greenlight modules."""
     gl = sys.modules.get("greenlight")
+    cfg_store = sys.modules.get("_gl.config_store")
     cfg = None
     if gl is not None:
         cfg = copy.deepcopy(gl.DEFAULTS)
@@ -52,6 +54,10 @@ def _patch_loaded_modules(monkeypatch, home: Path) -> None:
         monkeypatch.setattr(gl, "UNTRUSTED", {})
         if hasattr(gl, "_REF_RESOLVED_CACHE"):
             monkeypatch.setattr(gl, "_REF_RESOLVED_CACHE", {})
+    elif cfg_store is not None:
+        cfg = copy.deepcopy(cfg_store.DEFAULTS)
+    if cfg is not None and cfg_store is not None:
+        monkeypatch.setattr(cfg_store, "_SHARED_CONFIG", cfg)
 
     bindings: dict[str, dict[str, object]] = {
         "asks": {"_spent": [float("inf")]},  # no model call from a test that didn't ask for one

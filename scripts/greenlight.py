@@ -103,6 +103,7 @@ def __getattr__(name):
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent  # the skill dir: lifecycles/, prompts/, examples/, memory/
 STATE = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
+_STATE_INIT = STATE
 # Only what differs between users. config.json's keys replace these whole (no deep merge).
 DEFAULT_AGENTS = _config_store.DEFAULT_AGENTS
 DEFAULTS = _config_store.DEFAULTS
@@ -123,7 +124,8 @@ def config():
     return {**DEFAULTS, **raw}
 
 
-CONFIG = config()
+CONFIG = _config_store._SHARED_CONFIG if _config_store._SHARED_CONFIG is not None else config()
+_config_store._SHARED_CONFIG = CONFIG
 BOT = CONFIG["review_bot"]
 NOW_MS = time.time() * 1000
 DEAD_RE, LIMIT_RE = ade_common.DEAD_RE, ade_common.LIMIT_RE  # an agent logged out / out of usage, in any harness's words
@@ -434,12 +436,26 @@ def read_only(text):
             and not any(answer_changes(a) for a in answers))
 
 
+def _request_text():
+    """Return the active Chief/automation request text, or None if a configured request file is unreadable."""
+    if "GREENLIGHT_REQUEST" in os.environ:
+        return os.environ["GREENLIGHT_REQUEST"]
+    path = os.environ.get("GREENLIGHT_REQUEST_FILE")
+    if not path:
+        return ""
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
 def create_refused(args):
     """READ_ONLY_REFUSAL when args create a workspace for a read-only request, else None. --change overrides."""
     a = [x for x in args if not x.startswith("-")][:2]
     if a != ["worktree", "create"] or any(x.startswith("--change") for x in args):
         return None
-    return READ_ONLY_REFUSAL if read_only(os.environ.get("GREENLIGHT_REQUEST", "")) else None
+    req = _request_text()
+    return READ_ONLY_REFUSAL if req is None or read_only(req) else None
 
 
 def here():
@@ -4658,6 +4674,7 @@ def _run_ade_cli(raw_args):
         print(why, file=sys.stderr)
         sys.exit(3)
     os.environ.pop("GREENLIGHT_REQUEST", None)  # not for the ADE: a tmux server started here would hand it to every pane
+    os.environ.pop("GREENLIGHT_REQUEST_FILE", None)
     cleaned = [a for a in without_change(raw_args) if a != "--json"]
     if busy := _ade_launch_busy(cleaned):
         print(json.dumps({"error": busy}, indent=1))
@@ -4702,6 +4719,7 @@ def main():
     if cmd == "pane":  # greenlight.py pane ls|split|run|send|capture|wait|status|skill: agent-facing Basement pane CLI
         import pane
         os.environ.pop("GREENLIGHT_REQUEST", None)  # never leak a chat request id into a cold tmux server
+        os.environ.pop("GREENLIGHT_REQUEST_FILE", None)
         try:
             sys.exit(pane.main(sys.argv[2:]))
         except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as e:

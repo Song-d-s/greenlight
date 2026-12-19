@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import Carbon
 import Foundation
 import Security
@@ -1133,5 +1134,31 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           && droppedFileName(".env", tag: "t") == "t-file.env" && droppedFileName("", tag: "t") == "t-file"
           && droppedFileName(String(repeating: "x", count: 200), tag: "t") == "t-" + String(repeating: "x", count: 80)
           && droppedFileName("a").count == 10)
+    // Chief responsiveness: floatBuf24k (including unaligned slices), mdStreaming
+    do {
+        let fmt24 = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24000, channels: 1, interleaved: false)!
+        var raw = Data([0xAA])  // 1-byte prefix so the slice starts on an odd (unaligned) address
+        for sample: Int16 in [0, 32767, -32768] {
+            var le = sample.littleEndian
+            raw.append(Data(bytes: &le, count: 2))
+        }
+        let unalignedSlice = raw[1..<raw.count]
+        let buf = Speech.shared.floatBuf24k(unalignedSlice, format: fmt24)
+        let ch = buf?.floatChannelData?[0]
+        check("chief latency: floatBuf24k converts Int16 PCM safely including unaligned slices and rejects empty/1-byte input",
+              buf?.frameLength == 3
+              && ch != nil && abs(ch![0]) < 1e-6 && abs(ch![1] - Float(32767) / 32768.0) < 1e-5 && abs(ch![2] + 1.0) < 1e-6
+              && Speech.shared.floatBuf24k(Data(), format: fmt24) == nil
+              && Speech.shared.floatBuf24k(Data([0x01]), format: fmt24) == nil)
+        let mdEmpty = mdStreaming("")
+        let mdSingle = mdStreaming("Hello **world**")
+        let mdMulti = mdStreaming("Para one\n\nPara **two**")
+        let mdTrailing = mdStreaming("Para one\n\n")
+        check("chief latency: mdStreaming handles empty, single, multi-paragraph, and trailing double-newline text",
+              String(mdEmpty.characters).isEmpty
+              && String(mdSingle.characters) == "Hello world"
+              && String(mdMulti.characters) == "Para one\n\nPara two"
+              && String(mdTrailing.characters) == "Para one\n\n")
+    }
 }
 

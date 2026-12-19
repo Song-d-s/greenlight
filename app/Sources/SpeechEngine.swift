@@ -38,7 +38,6 @@ final class Speech {
     /// instead of each waiting on the same error, until warm() (voice mode starting, a new key, voice or engine).
     var stuck: String?
 
-    func pcm(_ text: String) -> AVAudioPCMBuffer? { data(text).flatMap(buffer) }
     func data(_ text: String) -> Data? {
         switch kind {
         case "kokoro": if ready { return kokoro(text) }; if status.isEmpty { status = "Kokoro is still loading" }; return nil
@@ -52,6 +51,22 @@ final class Speech {
         b.frameLength = b.frameCapacity
         d.withUnsafeBytes { _ = memcpy(b.int16ChannelData![0], $0.baseAddress!, Int(b.frameLength) * 2) }
         return b
+    }
+
+    /// Direct 24 kHz Int16 mono -> Float32 mono conversion (zero AVAudioConverter/resampler latency).
+    func floatBuf24k(_ d: Data, format: AVAudioFormat) -> AVAudioPCMBuffer? {
+        let frames = d.count / 2
+        guard frames > 0, let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)),
+              let dst = out.floatChannelData?[0] else { return nil }
+        out.frameLength = AVAudioFrameCount(frames)
+        d.withUnsafeBytes { raw in
+            let scale: Float = 1.0 / 32768.0
+            for i in 0..<frames {
+                let sample = Int16(littleEndian: raw.loadUnaligned(fromByteOffset: i * 2, as: Int16.self))
+                dst[i] = Float(sample) * scale
+            }
+        }
+        return out
     }
 
     func eleven(_ text: String) -> Data? {

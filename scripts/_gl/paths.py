@@ -18,8 +18,21 @@ def home() -> Path:
 
 
 def state_path(*parts: str | os.PathLike[str]) -> Path:
-    """Return a path inside the active Greenlight state directory."""
-    return home().joinpath(*parts) if parts else home()
+    """Return a path inside the active Greenlight state directory.
+
+    Honors runtime overrides to `greenlight.STATE` (when it diverges from the
+    initial import-time value) while still tracking dynamic `$GREENLIGHT_HOME` changes.
+    """
+    import sys  # noqa: PLC0415
+
+    gl = sys.modules.get("greenlight")
+    base = home()
+    if gl is not None:
+        gl_state = getattr(gl, "STATE", None)
+        gl_init = getattr(gl, "_STATE_INIT", None)
+        if isinstance(gl_state, Path) and gl_state != gl_init:
+            base = gl_state
+    return base.joinpath(*parts) if parts else base
 
 
 def ensure_home(mode: int = 0o700) -> Path:
