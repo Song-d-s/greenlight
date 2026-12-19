@@ -64,37 +64,94 @@ final class TelemetryStore: ObservableObject {
 
     // MARK: Model discovery
 
+    static let modelRefreshTTL: TimeInterval = 3600
+    static let modelAppearDebounce: TimeInterval = 5
+    var lastModelLoad: Date?
+    var uitestCatalogInjected = false
+    private var inFlightForce = false
+    private var pendingForceRefresh = false
+    private var pendingForceStamp: Date?
     var modelSources = [String: String]()
     @Published var availableModels: [(String, String)] = models
     @Published var modelDiscovery = ModelDiscovery.idle
 
-    func loadModels(using executor: RemoteExecutor = defaultExecutor) {
-        guard modelDiscovery == .idle || modelDiscovery == .failed else { return }
-        modelDiscovery = .loading
-        executor.run("\(py)/harness.py models") { [weak self] result in
-            let parsed: [(String, String)]
-            let sources: [String: String]
-            if result.succeeded, let rows = result.jsonArray() {
-                sources = rows.reduce(into: [:]) { map, row in
-                    if let id = row["id"] as? String { map[id] = row["source"] as? String }
-                }
-                parsed = rows.compactMap { r in
-                    guard let id = r["id"] as? String, !id.isEmpty, let name = r["name"] as? String, !name.isEmpty else { return nil }
-                    return (name, id)
-                }
-            } else {
-                sources = [:]
-                parsed = []
+    /// Refreshes models when a `ModelSelector` opens, debouncing sibling selectors mounted on the same pane
+    /// while preserving `--uitest` injected catalogs.
+    func refreshModelsOnAppear(now: Date? = nil, using executor: RemoteExecutor = defaultExecutor) {
+        if uitestCatalogInjected { return }
+        let checkNow = now ?? Date()
+        if let last = lastModelLoad {
+            let elapsed = checkNow.timeIntervalSince(last)
+            if elapsed >= 0 && elapsed < Self.modelAppearDebounce { return }
+        }
+        loadModels(force: true, now: now, using: executor)
+    }
+
+    func loadModels(force: Bool = false, now: Date? = nil, using executor: RemoteExecutor = defaultExecutor) {
+        if !force && uitestCatalogInjected { return }
+        if modelDiscovery == .loading {
+            if force && !inFlightForce {
+                pendingForceRefresh = true
+                pendingForceStamp = now
             }
+            return
+        }
+        let checkNow = now ?? Date()
+        if !force && modelDiscovery == .loaded {
+            guard let last = lastModelLoad else { return }
+            let elapsed = checkNow.timeIntervalSince(last)
+            guard elapsed < 0 || elapsed >= Self.modelRefreshTTL else { return }
+        }
+        let hadLoaded = modelDiscovery == .loaded || lastModelLoad != nil
+        inFlightForce = force
+        pendingForceRefresh = false
+        pendingForceStamp = nil
+        modelDiscovery = .loading
+        runModelDiscovery(force: force, hadLoaded: hadLoaded, stamped: now, using: executor)
+    }
+
+    private func runModelDiscovery(force: Bool, hadLoaded: Bool, stamped: Date?, using executor: RemoteExecutor) {
+        let cmd = force ? "\(py)/harness.py models --refresh" : "\(py)/harness.py models"
+        executor.run(cmd) { [weak self] result in
+            if force && result.exitCode == 2 {
+                // Older remote hosts don't recognize `models --refresh`; fall back to cached `models`.
+                DispatchQueue.main.async {
+                    self?.runModelDiscovery(force: false, hadLoaded: hadLoaded, stamped: stamped, using: executor)
+                }
+                return
+            }
+            let (parsed, sources) = Self.parseModelRows(result)
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.modelDiscovery = parsed.isEmpty ? .failed : .loaded
+                self.inFlightForce = false
                 if !parsed.isEmpty {
+                    self.lastModelLoad = stamped ?? Date()
+                    self.modelDiscovery = .loaded
                     self.modelSources = sources
                     self.availableModels = parsed
+                } else {
+                    self.modelDiscovery = hadLoaded ? .loaded : .failed
+                }
+                if self.pendingForceRefresh {
+                    let queuedStamp = self.pendingForceStamp
+                    self.pendingForceRefresh = false
+                    self.pendingForceStamp = nil
+                    self.loadModels(force: true, now: queuedStamp, using: executor)
                 }
             }
         }
+    }
+
+    private static func parseModelRows(_ result: RPCResult) -> ([(String, String)], [String: String]) {
+        guard result.succeeded, let rows = result.jsonArray() else { return ([], [:]) }
+        let sources = rows.reduce(into: [String: String]()) { map, row in
+            if let id = row["id"] as? String { map[id] = row["source"] as? String }
+        }
+        let parsed: [(String, String)] = rows.compactMap { r in
+            guard let id = r["id"] as? String, !id.isEmpty, let name = r["name"] as? String, !name.isEmpty else { return nil }
+            return (name, id)
+        }
+        return (parsed, sources)
     }
 
     func modelName(for id: String) -> String {
