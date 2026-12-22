@@ -123,7 +123,28 @@ def settings_look(ui, target, ghostty_home):
         cfg.unlink()
     assert ui.action("restyle", accent="signal", codeFont="SF Mono")["ok"]
     look("signal", "SF Mono")
-    print("ok  Settings' accent and code font reach the main and an extra Basement window live; Ghostty's font-family wins in the terminal")
+    # Settings › Appearance › Theme and its Advanced colours (DESIGN.md §2.6): Center and every Basement window, live.
+    # Also verify Teal + white custom accent gives computed --accent=#FFFFFF and dark --on-accent (not shadowed by --mc-accent).
+    colors = {"dark": {"canvas": "102030", "accent": "FFFFFF"}, "light": {"canvas": "F0F4FA", "accent": "FFFFFF"}, "nope": {"canvas": "zz"}}
+    expected = {"dark": {"canvas": "102030", "accent": "FFFFFF"}, "light": {"canvas": "F0F4FA", "accent": "FFFFFF"}}
+    assert ui.action("restyle", accent="teal", theme="night", colors=json.dumps(colors))["custom"] == expected
+    worn = """(() => {
+      const cs = getComputedStyle(document.documentElement);
+      const bg = cs.getPropertyValue("--ds-bg-canvas").trim().toUpperCase();
+      const acc = cs.getPropertyValue("--accent").trim().toUpperCase();
+      const onAcc = cs.getPropertyValue("--on-accent").trim().toUpperCase();
+      return document.documentElement.dataset.theme === "night"
+        && (bg === "#102030" || bg === "#F0F4FA")
+        && acc === "#FFFFFF" && onAcc !== "#FFFFFF" && /^#[0-9A-F]{6}$/.test(onAcc);
+    })()"""
+    for t in (*pages, "dashboard"):
+        ui.wait_for(t, worn, timeout=10)
+    assert ui.action("restyle", accent="signal", theme="forest", colors="{}")["ok"]
+    for t in (*pages, "dashboard"):
+        ui.wait_for(t, """document.documentElement.dataset.theme === "forest"
+          && !(document.documentElement.getAttribute("style") || "").includes("--ds-bg-canvas")""", timeout=10)
+    print("ok  Settings' accent, code font, theme and custom colours reach the main and an extra Basement window and Center live; "
+          "Ghostty's font-family wins in the terminal")
 
 
 def drag_and_double_click(ui, target):

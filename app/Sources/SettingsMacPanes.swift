@@ -59,6 +59,8 @@ extension SettingsView {
                 darkTheme = named("", "Greenlight")
                 lightTheme = named("", "GitHub Light")
                 accentName = "signal"
+                themeName = DSPalette.themes[0].id
+                customColors = [:]
                 chatFont = "System"
                 codeFont = "SF Mono"
                 fontSize = 13
@@ -77,7 +79,7 @@ extension SettingsView {
         VStack(alignment: .leading, spacing: DS.Space.s16) {
             VStack(alignment: .leading, spacing: DS.Space.s12) {
                 HStack {
-                    sectionHeader("Theme")
+                    sectionHeader("Appearance")
                     Spacer()
                     note(appearanceMode == "auto" ? "Follows macOS" : appearanceMode == "dark" ? "Dark in every window" : "Light in every window")
                 }
@@ -90,7 +92,16 @@ extension SettingsView {
                     }
                 }
             }
+            VStack(alignment: .leading, spacing: DS.Space.s12) {
+                HStack {
+                    sectionHeader("Theme")
+                    Spacer()
+                    note(customColors.isEmpty ? themeSet.name : "\(themeSet.name) with your colours")
+                }
+                HStack(spacing: DS.Space.s16) { ForEach(DSPalette.themes, id: \.id) { ThemeTile(c: c, t: $0) } }
+            }
             box {
+                appearanceDisclosure(.colors, "Advanced colours", customColors.isEmpty ? "The theme's own" : "Custom") { customColorRows }
                 row("Accent color", "Used for buttons, links and focus.") {
                     HStack(spacing: DS.Space.s4) { ForEach(accents, id: \.id) { AccentDot(c: c, a: $0) } }
                 }
@@ -147,6 +158,25 @@ extension SettingsView {
         let expanded = rs.appearanceDetail == section
         linkRow(title, value, expanded: expanded) { rs.appearanceDetail = expanded ? nil : section }
         if expanded { dependent(off: false, content) }
+    }
+
+    /// Advanced colours (§2.6): each key colour in light and in dark, over the theme. A dot marks one you've set.
+    @ViewBuilder private var customColorRows: some View {
+        row("", "Pick a colour to replace the theme's own. Everything else follows it.") {
+            Text("Light").font(ds(DS.TypeRole.caption)).foregroundColor(sub).frame(width: 44)
+            Text("Dark").font(ds(DS.TypeRole.caption)).foregroundColor(sub).frame(width: 44)
+        }
+        ForEach(customColorKeys, id: \.id) { k in
+            row(k.name) {
+                CustomColorWell(c: c, key: k.id, name: k.name, dark: false).frame(width: 44)
+                CustomColorWell(c: c, key: k.id, name: k.name, dark: true).frame(width: 44)
+            }
+        }
+        if let warn = customContrastWarningText() { row("", warn) { EmptyView() } }
+        row("") {
+            Button("Use the theme's colours") { c.restyle { customColors = [:] } }.disabled(customColors.isEmpty)
+                .background(UITestTag(id: "resetCustomColors"))
+        }
     }
 
     private var customDashboard: Bool { c.customPage || !c.fluidURL.isEmpty }

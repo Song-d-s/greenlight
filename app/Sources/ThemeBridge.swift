@@ -75,14 +75,18 @@ let themes = [
 ]
 /// The accents (brand/DESIGN.md §2.3): Signal (the default), Teal and Graphite. Each is the 12-step scale's semantic set.
 struct AccentSet { let id, name: String; let solid, hover, fg, subtle, ring, onSolid: DSColor }
-let accents = [
-    AccentSet(id: "signal", name: "Signal", solid: DS.Palette.accentSolid, hover: DS.Palette.accentHover, fg: DS.Palette.accentFg,
-              subtle: DS.Palette.accentSubtle, ring: DS.Palette.accentRing, onSolid: DS.Palette.accentOnSolid),
-    AccentSet(id: "teal", name: "Teal", solid: DS.AccentTeal.solid, hover: DS.AccentTeal.hover, fg: DS.AccentTeal.fg,
-              subtle: DS.AccentTeal.subtle, ring: DS.AccentTeal.ring, onSolid: DS.AccentTeal.onSolid),
-    AccentSet(id: "graphite", name: "Graphite", solid: DS.AccentGraphite.solid, hover: DS.AccentGraphite.hover, fg: DS.AccentGraphite.fg,
-              subtle: DS.AccentGraphite.subtle, ring: DS.AccentGraphite.ring, onSolid: DS.AccentGraphite.onSolid),
-]
+/// The three preset accents in the current theme (Graphite follows the theme's neutral scale).
+var accents: [AccentSet] {
+    let p = themeSet.palette, g = themeSet.graphite
+    return [
+        AccentSet(id: "signal", name: "Signal", solid: p.accentSolid, hover: p.accentHover, fg: p.accentFg,
+                  subtle: p.accentSubtle, ring: p.accentRing, onSolid: p.accentOnSolid),
+        AccentSet(id: "teal", name: "Teal", solid: DS.AccentTeal.solid, hover: DS.AccentTeal.hover, fg: DS.AccentTeal.fg,
+                  subtle: DS.AccentTeal.subtle, ring: DS.AccentTeal.ring, onSolid: DS.AccentTeal.onSolid),
+        AccentSet(id: "graphite", name: "Graphite", solid: g.solid, hover: g.hover, fg: g.fg,
+                  subtle: g.subtle, ring: g.ring, onSolid: g.onSolid),
+    ]
+}
 /// An accent from before the redesign (one of eight swatch hexes, or nil for the theme's own) to the nearest of the three
 /// (§2.3): Cyan, Blue and Purple become Teal; Green, Amber, Orange, Rose, Pink and the theme's own become Signal.
 func migratedAccent(_ oldHex: String?) -> String { ["2AC3DE", "7AA2F7", "BD93F9"].contains(oldHex?.uppercased() ?? "") ? "teal" : "signal" }
@@ -103,7 +107,199 @@ var isDark: Bool { appearanceMode == "auto" ? NSApp.effectiveAppearance.bestMatc
 var theme: Theme { isDark ? darkTheme : lightTheme }
 /// The accent's id ("signal", "teal", "graphite"); a stored pre-redesign swatch migrates once.
 var accentName = ud.string(forKey: "accentName").flatMap { n in accents.contains { $0.id == n } ? n : nil } ?? migratedAccent(ud.string(forKey: "accent"))
-var accentSet: AccentSet { accents.first { $0.id == accentName } ?? accents[0] }
+/// The chosen preset accent before any Advanced accent override.
+var baseAccentSet: AccentSet { accents.first { $0.id == accentName } ?? accents[0] }
+/// The active accent set, with any per-appearance Advanced "accent" override applied across every token.
+var accentSet: AccentSet {
+    let base = baseAccentSet
+    let l = customRGB("accent", dark: false), d = customRGB("accent", dark: true)
+    guard l != nil || d != nil else { return base }
+    let surf = DS.Palette.bgSurface, ink = themeSet.palette.fgDefault.light
+    let pair = { (fallback: DSColor) in DSColor(light: l ?? fallback.light, dark: d ?? fallback.dark) }
+    return AccentSet(
+        id: base.id, name: base.name,
+        solid: pair(base.solid), hover: pair(base.hover), fg: pair(base.fg),
+        subtle: DSColor(light: l.map { mixRGB($0, surf.light, 0.16) } ?? base.subtle.light,
+                        dark: d.map { mixRGB($0, surf.dark, 0.16) } ?? base.subtle.dark),
+        ring: pair(base.ring),
+        onSolid: DSColor(light: l.map { onSolidRGB($0, ink: ink) } ?? base.onSolid.light,
+                         dark: d.map { onSolidRGB($0, ink: ink) } ?? base.onSolid.dark)
+    )
+}
+/// Settings › Appearance › Theme (brand/DESIGN.md §2.6): Forest (the default), Night shift or Phosphor.
+var themeName = ud.string(forKey: "themeName").flatMap { n in DSPalette.themes.contains { $0.id == n } ? n : nil } ?? DSPalette.themes[0].id
+var themeSet: DSTheme { DSPalette.themes.first { $0.id == themeName } ?? DSPalette.themes[0] }
+/// Settings › Appearance › Advanced: key colours over the theme, per appearance ("light"/"dark" → key → "RRGGBB").
+var customColors: [String: [String: String]] = cleanCustomColors(ud.dictionary(forKey: "themeColors"))
+
+/// One Advanced colour entry (brand/DESIGN.md §2.6): single source of truth for validation, CSS, Swift palette and Settings.
+struct CustomColorSpec {
+    let id, name: String
+    let cssVars: [String]
+    let paths: [WritableKeyPath<DSPalette, DSColor>]
+    var tintBgCSS: String? = nil
+    var tintBorderCSS: String? = nil
+    var tintBg: WritableKeyPath<DSPalette, DSColor>? = nil
+    var tintBorder: WritableKeyPath<DSPalette, DSColor>? = nil
+    var onSolidCSS: String? = nil
+    var onSolidPath: WritableKeyPath<DSPalette, DSColor>? = nil
+}
+
+let customColorSpecs: [CustomColorSpec] = [
+    CustomColorSpec(id: "canvas", name: "Background", cssVars: ["--ds-bg-canvas"], paths: [\.bgCanvas]),
+    CustomColorSpec(id: "chrome", name: "Bars and sidebar", cssVars: ["--ds-bg-chrome"], paths: [\.bgChrome]),
+    CustomColorSpec(id: "surface", name: "Cards and panels", cssVars: ["--ds-bg-surface", "--ds-bg-raised"], paths: [\.bgSurface, \.bgRaised]),
+    CustomColorSpec(id: "fg", name: "Text", cssVars: ["--ds-fg-default"], paths: [\.fgDefault]),
+    CustomColorSpec(id: "muted", name: "Secondary text", cssVars: ["--ds-fg-muted"], paths: [\.fgMuted]),
+    CustomColorSpec(id: "accent", name: "Accent", cssVars: ["--ds-accent-solid", "--ds-accent-hover", "--ds-accent-ring", "--ds-accent-fg"],
+                    paths: [\.accentSolid, \.accentHover, \.accentRing, \.accentFg],
+                    tintBgCSS: "--ds-accent-subtle", tintBg: \.accentSubtle,
+                    onSolidCSS: "--ds-accent-on-solid", onSolidPath: \.accentOnSolid),
+    CustomColorSpec(id: "needs", name: "Needs you", cssVars: ["--ds-status-needs-solid", "--ds-status-needs-fg"],
+                    paths: [\.statusNeedsSolid, \.statusNeedsFg],
+                    tintBgCSS: "--ds-status-needs-bg", tintBorderCSS: "--ds-status-needs-border",
+                    tintBg: \.statusNeedsBg, tintBorder: \.statusNeedsBorder,
+                    onSolidCSS: "--ds-status-needs-on-solid", onSolidPath: \.statusNeedsOnSolid),
+    CustomColorSpec(id: "your_move", name: "Your move", cssVars: ["--ds-status-your-move-solid", "--ds-status-your-move-fg"],
+                    paths: [\.statusYourMoveSolid, \.statusYourMoveFg],
+                    tintBgCSS: "--ds-status-your-move-bg", tintBorderCSS: "--ds-status-your-move-border",
+                    tintBg: \.statusYourMoveBg, tintBorder: \.statusYourMoveBorder,
+                    onSolidCSS: "--ds-status-your-move-on-solid", onSolidPath: \.statusYourMoveOnSolid),
+    CustomColorSpec(id: "working", name: "Working", cssVars: ["--ds-status-working-solid", "--ds-status-working-fg"],
+                    paths: [\.statusWorkingSolid, \.statusWorkingFg],
+                    tintBgCSS: "--ds-status-working-bg", tintBorderCSS: "--ds-status-working-border",
+                    tintBg: \.statusWorkingBg, tintBorder: \.statusWorkingBorder,
+                    onSolidCSS: "--ds-status-working-on-solid", onSolidPath: \.statusWorkingOnSolid),
+    CustomColorSpec(id: "crashed", name: "Crashed", cssVars: ["--ds-status-crashed-solid", "--ds-status-crashed-fg"],
+                    paths: [\.statusCrashedSolid, \.statusCrashedFg],
+                    tintBgCSS: "--ds-status-crashed-bg", tintBorderCSS: "--ds-status-crashed-border",
+                    tintBg: \.statusCrashedBg, tintBorder: \.statusCrashedBorder,
+                    onSolidCSS: "--ds-status-crashed-on-solid", onSolidPath: \.statusCrashedOnSolid),
+]
+/// The key colours the Advanced view offers, in its order: (key, label).
+let customColorKeys: [(id: String, name: String)] = customColorSpecs.map { ($0.id, $0.name) }
+private let customColorSpecById: [String: CustomColorSpec] = Dictionary(uniqueKeysWithValues: customColorSpecs.map { ($0.id, $0) })
+
+/// Converts an NSColor into a clamped 6-digit uppercase sRGB hex string ("RRGGBB"), or nil if not convertible to sRGB.
+func srgbHex(_ c: NSColor) -> String? {
+    guard let n = c.usingColorSpace(.sRGB) else { return nil }
+    let ch = { (x: CGFloat) in min(255, max(0, Int((x * 255).rounded()))) }
+    return String(format: "%02X%02X%02X", ch(n.redComponent), ch(n.greenComponent), ch(n.blueComponent))
+}
+
+/// Only known keys and strictly six ASCII hex bytes (optional single leading `#`) survive.
+func cleanCustomColors(_ raw: [String: Any]?) -> [String: [String: String]] {
+    var out: [String: [String: String]] = [:]
+    for mode in ["light", "dark"] {
+        guard let m = raw?[mode] as? [String: Any] else { continue }
+        let kept = m.compactMapValues { v -> String? in
+            guard var s = v as? String else { return nil }
+            if s.hasPrefix("#") { s.removeFirst() }
+            let bytes = s.utf8
+            guard bytes.count == 6, bytes.allSatisfy({ (0x30...0x39).contains($0) || (0x41...0x46).contains($0) || (0x61...0x66).contains($0) }) else { return nil }
+            return s.uppercased()
+        }.filter { customColorSpecById[$0.key] != nil }
+        if !kept.isEmpty { out[mode] = kept }
+    }
+    return out
+}
+
+private func customRGB(_ key: String, dark: Bool) -> UInt32? {
+    customColors[dark ? "dark" : "light"]?[key].flatMap { UInt32($0, radix: 16) }
+}
+
+private func rgbColor(_ v: UInt32) -> NSColor {
+    NSColor(srgbRed: CGFloat(v >> 16 & 255) / 255, green: CGFloat(v >> 8 & 255) / 255, blue: CGFloat(v & 255) / 255, alpha: 1)
+}
+
+/// Linear sRGB channel mix matching CSS `color-mix(in srgb, #a frac, #b)`.
+func mixRGB(_ a: UInt32, _ b: UInt32, _ frac: Double) -> UInt32 {
+    func ch(_ x: UInt32, _ y: UInt32) -> UInt32 {
+        UInt32(min(255, max(0, Int((Double(x) * frac + Double(y) * (1 - frac)).rounded()))))
+    }
+    let r = ch(a >> 16 & 255, b >> 16 & 255), g = ch(a >> 8 & 255, b >> 8 & 255), bl = ch(a & 255, b & 255)
+    return (r << 16) | (g << 8) | bl
+}
+
+/// Higher-contrast text colour on a solid fill: pure white or the theme's dark ink.
+func onSolidRGB(_ fill: UInt32, ink: UInt32 = themeSet.palette.fgDefault.light) -> UInt32 {
+    let f = rgbColor(fill)
+    return contrastRatio(f, rgbColor(0xFFFFFF)) >= contrastRatio(f, rgbColor(ink)) ? 0xFFFFFF : ink
+}
+
+/// Every variable the custom colours can set, so a page drops the ones no longer chosen.
+let customColorVarNames: [String] = customColorSpecs.flatMap { spec -> [String] in
+    spec.cssVars + [spec.tintBgCSS, spec.tintBorderCSS, spec.onSolidCSS].compactMap { $0 }
+}.sorted()
+
+/// The custom colours as page variables for one appearance: name → CSS value (hex, or a color-mix of a hex over the surface).
+func customColorCSS(dark: Bool) -> [String: String] {
+    var out: [String: String] = [:]
+    let ink = themeSet.palette.fgDefault.light
+    for (k, h) in customColors[dark ? "dark" : "light"] ?? [:] {
+        guard let spec = customColorSpecById[k] else { continue }
+        for v in spec.cssVars { out[v] = "#" + h }
+        if let bg = spec.tintBgCSS { out[bg] = "color-mix(in srgb, #\(h) 16%, var(--ds-bg-surface))" }
+        if let bd = spec.tintBorderCSS { out[bd] = "color-mix(in srgb, #\(h) 45%, var(--ds-bg-surface))" }
+        if let on = spec.onSolidCSS, let rgb = UInt32(h, radix: 16) {
+            out[on] = String(format: "#%06X", onSolidRGB(rgb, ink: ink))
+        }
+    }
+    return out
+}
+
+/// A key colour's value in the theme itself, before any custom colour (what Settings' well shows until you pick one).
+func themeKeyColor(_ key: String, dark: Bool) -> NSColor {
+    if key == "accent" { return baseAccentSet.solid.ns(dark: dark) }
+    let p = themeSet.palette
+    return (customColorSpecById[key]?.paths.first.map { p[keyPath: $0] } ?? p.fgDefault).ns(dark: dark)
+}
+
+/// Puts the chosen theme and its custom colours into DS.Palette / DS.contrast / DS.graphite for native views.
+func applyTheme() {
+    var p = themeSet.palette
+    let ink = themeSet.palette.fgDefault.light
+    // Apply direct keys (including bgSurface) before derived tints that mix over bgSurface.
+    for spec in customColorSpecs {
+        let l = customRGB(spec.id, dark: false), d = customRGB(spec.id, dark: true)
+        guard l != nil || d != nil else { continue }
+        for path in spec.paths {
+            p[keyPath: path] = DSColor(light: l ?? p[keyPath: path].light, dark: d ?? p[keyPath: path].dark)
+        }
+        if let onPath = spec.onSolidPath {
+            p[keyPath: onPath] = DSColor(light: l.map { onSolidRGB($0, ink: ink) } ?? p[keyPath: onPath].light,
+                                         dark: d.map { onSolidRGB($0, ink: ink) } ?? p[keyPath: onPath].dark)
+        }
+    }
+    let surf = p.bgSurface
+    for spec in customColorSpecs where spec.tintBg != nil || spec.tintBorder != nil {
+        let l = customRGB(spec.id, dark: false), d = customRGB(spec.id, dark: true)
+        guard l != nil || d != nil else { continue }
+        if let bgPath = spec.tintBg {
+            p[keyPath: bgPath] = DSColor(light: l.map { mixRGB($0, surf.light, 0.16) } ?? p[keyPath: bgPath].light,
+                                         dark: d.map { mixRGB($0, surf.dark, 0.16) } ?? p[keyPath: bgPath].dark)
+        }
+        if let bdPath = spec.tintBorder {
+            p[keyPath: bdPath] = DSColor(light: l.map { mixRGB($0, surf.light, 0.45) } ?? p[keyPath: bdPath].light,
+                                         dark: d.map { mixRGB($0, surf.dark, 0.45) } ?? p[keyPath: bdPath].dark)
+        }
+    }
+    DS.palette = p
+    DS.contrast = themeSet.contrast
+    DS.graphite = themeSet.graphite
+}
+
+/// Warning when Advanced colours put text or secondary text under 4.5:1 on the background or cards, in either appearance.
+func customContrastWarningText() -> String? {
+    guard !customColors.isEmpty else { return nil }
+    let low = [false, true].filter { d in
+        let txt = [DS.Palette.fgDefault.ns(dark: d), DS.Palette.fgMuted.ns(dark: d)]
+        let bgs = [DS.Palette.bgCanvas.ns(dark: d), DS.Palette.bgSurface.ns(dark: d)]
+        return txt.contains { t in bgs.contains { contrastRatio(t, $0) < 4.5 } }
+    }
+    return low.isEmpty ? nil : "Text is hard to read in \(low.map { $0 ? "dark" : "light" }.joined(separator: " and ")): under 4.5:1 on the background or cards."
+}
+
 var chatFont = ud.string(forKey: "chatFont") ?? "System"
 var codeFont = ud.string(forKey: "codeFont") ?? "SF Mono"
 /// Settings › Text size's range: the slider's, and the widest the window bar's floors are sized for (Floors.width).
@@ -214,16 +410,30 @@ extension DSType {
     var fontWeight: Font.Weight { weight >= 700 ? .bold : weight >= 600 ? .semibold : weight >= 500 ? .medium : .regular }
 }
 /// A type role (brand/DESIGN.md §3) as a font at Settings › Text size; `mono` sets it in the code font, `face` in the chat font.
-func ds(_ t: DSType, mono: Bool = false, face: String = "System") -> Font { sys(size: t.size, weight: t.fontWeight, design: mono ? .monospaced : .default, face: face) }
+/// A type role's font. Phosphor (§2.6) sets the system-font UI in mono; a named face is left alone.
+func ds(_ t: DSType, mono: Bool = false, face: String = "System") -> Font {
+    sys(size: t.size, weight: t.fontWeight, design: mono || (face == "System" && themeSet.mono) ? .monospaced : .default, face: face)
+}
 extension Color {
     /// A colour token in the given appearance.
     init(_ c: DSColor, dark: Bool) { self.init(nsColor: c.ns(dark: dark)) }
 }
-/// A colour token as an NSColor that follows whatever appearance it's drawn in (window backgrounds, AppKit views).
-func dsDynamic(_ c: DSColor) -> NSColor {
-    NSColor(name: nil) { a in c.ns(dark: a.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua) }
+/// A colour token as an NSColor that follows both appearance and live theme changes (window backgrounds, AppKit views).
+func dsDynamic(_ color: @escaping @Sendable () -> DSColor) -> NSColor {
+    NSColor(name: nil) { a in color().ns(dark: a.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua) }
 }
 /// A colour token as "RRGGBB", for the places that still carry colours as hex strings (Look).
 func dsHex(_ c: DSColor, dark: Bool) -> String { String(format: "%06X", dark ? c.dark : c.light) }
 /// The chosen chat font: for the conversation's own text (messages, the composer, questions), not the chrome around it.
 func chatFace(size: CGFloat, weight: Font.Weight = .regular) -> Font { sys(size: size, weight: weight, face: chatFont) }
+
+/// WCAG 2 contrast ratio of two opaque colours (1…21).
+func contrastRatio(_ a: NSColor, _ b: NSColor) -> Double {
+    func lum(_ c: NSColor) -> Double {
+        guard let c = c.usingColorSpace(.sRGB) else { return 0 }
+        func ch(_ v: CGFloat) -> Double { let v = Double(v); return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
+        return 0.2126 * ch(c.redComponent) + 0.7152 * ch(c.greenComponent) + 0.0722 * ch(c.blueComponent)
+    }
+    let (x, y) = (lum(a), lum(b))
+    return (max(x, y) + 0.05) / (min(x, y) + 0.05)
+}
